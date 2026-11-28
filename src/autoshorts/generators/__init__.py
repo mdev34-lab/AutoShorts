@@ -1,9 +1,8 @@
 """Generator registry.
 
 Generator classes are imported lazily so that running one video type never
-imports the modules of another. The Shopee product pipeline
-(generators/product.py and modules/product/*) was separated back out to its
-own project (shopee-short); AutoShorts is a prompt/URL-in, video-out CLI.
+imports the modules of another. The registry currently exposes only the
+explainer generator.
 """
 
 import importlib
