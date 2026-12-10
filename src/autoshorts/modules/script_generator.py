@@ -437,7 +437,12 @@ class ScriptGenerator:
             "- If a source contradicts a script claim, the SOURCE wins. "
             "NEVER leave a hallucination uncorrected.\n"
             "- If NO source confirms a specific claim (score, streak, percentage, event), "
-            "consider it UNVERIFIED and remove or rephrase it as uncertain.\n"
+            "consider it UNVERIFIED and REMOVE the claim from the paragraphs entirely.\n"
+            "- The paragraphs are spoken narration for viewers. NEVER write commentary "
+            "about the fact-check process or its source set inside them "
+            "(no 'nao foi confirmado', 'segundo as fontes fornecidas', 'nao deixa claro'). "
+            "Keep legitimate attribution to named sources and meaningful qualifications. "
+            "Put fact-check explanations only in the corrections array.\n"
             "- Pay attention to chronology: if sources mention an event ended or a record was broken in year X, "
             "do NOT let the script claim it still holds in a later year."
         )
@@ -466,7 +471,14 @@ class ScriptGenerator:
                             f"Apenas corrija erros factuais mantendo a estrutura original."
                         )
                 data = self._make_json_api_call(system_prompt, prompt)
-                corrected = data.get("paragraphs") or []
+                proposed = data.get("paragraphs") or []
+                corrected = self._strip_verification_leakage(proposed)
+                removed_commentary = corrected != proposed
+                if removed_commentary:
+                    corrections_flagged = True
+                    corrected = self._validate_paragraphs(corrected)
+                    if corrected:
+                        corrected_best = corrected
                 prev_count = len(corrected)
                 corrections = data.get("corrections") or []
                 is_verified = data.get("verified", False)
@@ -512,8 +524,8 @@ class ScriptGenerator:
             # A structurally valid corrected script could not be produced:
             # fail closed instead of narrating the flagged original.
             log(
-                "Fact verification flagged corrections but produced no valid "
-                "corrected script; refusing to narrate the flagged original",
+                "Fact verification flagged corrections or commentary but produced no valid "
+                "cleaned script; refusing to narrate the flagged original",
                 "ERROR",
             )
             return []
@@ -523,6 +535,57 @@ class ScriptGenerator:
             "WARNING",
         )
         return paragraphs
+
+    # Fact-check process leakage: sentences where the checker narrates its own
+    # verification (what sources did or did not confirm) instead of the story.
+    # Deliberately narrow: ordinary attribution ("segundo a CBF"), qualified
+    # claims ("cerca de 70 mil") and the word "fonte" alone are never matched.
+    _VERIFICATION_LEAK = re.compile(
+        r"\b(?:"
+        r"fontes?\s+(?:fornecidas?|consultadas?|pesquisadas?)"
+        r"|(?:n[\u00e3a]o\s+(?:foi|foram|est[\u00e1a]|est[\u00e3a]o)\s+"
+        r"(?:\w+\s+){0,2}?(?:confirmad|verificad|comprovad)[oa]s?\s+"
+        r"(?:pelas?|nas?)\s+fontes?\s*(?=[.!?;,:\u2026]|$))"
+        r"|(?:a\s+fonte|as\s+fontes)\s+[^.!?;\u2026]*?"
+        r"\bn[\u00e3a]o\s+deix(?:a|am)\s+claro"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_verification_leakage(cls, paragraphs: list) -> list:
+        """Drop sentences that narrate the fact-check itself.
+
+        Only removes; never rewrites or adds a fact. A paragraph left empty is
+        dropped. Does not log the removed prose.
+        """
+        out: list = []
+        for p in paragraphs:
+            if not isinstance(p, str):
+                out.append(p)
+                continue
+            masked = cls._SENTENCE_SPLIT_ABBREV.sub(
+                lambda m: m.group(0)[:-1] + "<DOT>", p
+            )
+            masked = cls._SENTENCE_SPLIT_INITIAL.sub(
+                lambda m: m.group(0)[:-1] + "<DOT>", masked
+            )
+            kept: list[str] = []
+            removed = False
+            for sent in re.split(r"(?<=[.!?\u2026])\s+", masked):
+                sent = sent.strip().replace("<DOT>", ".")
+                if not sent:
+                    continue
+                if cls._VERIFICATION_LEAK.search(sent):
+                    removed = True
+                    log("Removed fact-check commentary from narration", "WARNING")
+                    continue
+                kept.append(sent)
+            if not removed:
+                out.append(p)
+            elif kept:
+                out.append(" ".join(kept))
+        return out
 
     _SENTENCE_SPLIT_ABBREV = re.compile(
         r"\b(?:dr|dra|sr|sra|srta|prof|profa|pe|etc|obs|vs|pag|tel|av|jr"
