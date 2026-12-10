@@ -1232,3 +1232,122 @@ class TestFactVerificationFailClosed:
         assert "Eng. Souza" in joined and "S. Paulo" in joined
         for paragraph in split:
             assert not paragraph.rstrip().endswith(("Dom.", "Frei.", "Eng.", "S."))
+
+
+class TestVerificationLeakage:
+    """The fact-checker must never narrate its own verification."""
+
+    strip = staticmethod(ScriptGenerator._strip_verification_leakage)
+
+    def test_removes_real_leaked_sentences(self):
+        leaked = [
+            "O Flamengo foi campe\u00e3o. A entrega da ta\u00e7a em 2 de dezembro, no Maracan\u00e3, "
+            "n\u00e3o foi confirmada pelas fontes.",
+            "A fonte menciona 82 pontos, mas n\u00e3o deixa claro se esse total foi alcan\u00e7ado "
+            "com o empate.",
+            "O n\u00famero de mais de 70 mil pessoas n\u00e3o foi confirmado pelas fontes fornecidas.",
+            "Foi 1 a 1. A sa\u00edda de Jos\u00e9 Boto n\u00e3o foram confirmadas pelas fontes.",
+        ]
+        result = self.strip(leaked)
+        joined = " ".join(result)
+        assert "confirmad" not in joined
+        assert "fontes" not in joined
+        assert "deixa claro" not in joined
+        assert "O Flamengo foi campe\u00e3o." in joined
+        assert "Foi 1 a 1." in joined
+        assert len(result) == 2  # fully leaked paragraphs are dropped
+
+    def test_preserves_legitimate_attribution_and_qualified_claims(self):
+        clean = [
+            "Segundo a CBF, o Flamengo conquistou o t\u00edtulo. Cerca de 70 mil pessoas "
+            "foram ao Maracan\u00e3.",
+            "A fonte oficial do clube divulgou a lista. O t\u00edtulo ainda n\u00e3o foi "
+            "comemorado nas ruas.",
+            "A federação não deixa claro quando fará o sorteio. A data não foi confirmada pela CBF.",
+            "Segundo as fontes fornecidas pela CBF, a final será domingo.",
+            "A data não foi confirmada pelas fontes do clube.",
+            "As fontes disponíveis da CBF não confirmam o horário.",
+            "As fontes oficiais da CBF não deixam claro o horário.",
+            "A fonte oficial do clube menciona a saída, mas não deixa claro o motivo.",
+            "O Dr. Silva e J. Arias n\u00e3o foram escalados. O placar foi 1x1.",
+        ]
+        assert self.strip(clean) == clean
+
+    def test_prompt_forbids_commentary_and_checker_output_is_stripped(self):
+        generator = ScriptGenerator(web_search=False)
+        generator.searcher = Mock()
+        generator.searcher.search_with_queries.return_value = [
+            {"title": "F", "url": "https://e.com", "body": "d"}
+        ]
+        generator.searcher.format_context.return_value = "FONTES"
+        attempt = {
+            "verified": False,
+            "corrections": [{"claim": "x", "correction": "y"}],
+            "paragraphs": [
+                "O Flamengo empatou com o Palmeiras. O hor\u00e1rio n\u00e3o foi confirmado "
+                "pelas fontes.",
+                "O time conquistou o d\u00e9cimo t\u00edtulo.",
+                "A torcida lotou o Maracan\u00e3.",
+                "O elenco comemorou muito.",
+            ],
+        }
+        captured = {}
+
+        def fake(self_, system_prompt, prompt):
+            captured["system"] = system_prompt
+            return attempt
+
+        with patch.object(ScriptGenerator, "_make_json_api_call", fake):
+            result = generator._verify_factual_claims(["a", "b", "c", "d"], "assunto")
+        assert "NEVER write commentary" in captured["system"]
+        assert all("confirmado" not in p for p in result)
+        assert "O Flamengo empatou com o Palmeiras." in " ".join(result)
+
+    def test_short_cleaned_response_never_restores_original(self):
+        generator = ScriptGenerator(web_search=False)
+        generator.searcher = Mock()
+        generator.searcher.search_with_queries.return_value = [
+            {"title": "Report", "url": "https://example.com/report", "body": "Text"}
+        ]
+        generator.searcher.format_context.return_value = "FONTES"
+        original = ["O horário não foi confirmado pelas fontes."] * 3
+        response = {"verified": True, "corrections": [], "paragraphs": original}
+        with patch.object(
+            ScriptGenerator, "_make_json_api_call", return_value=response
+        ):
+            assert generator._verify_factual_claims(original, "assunto") == []
+
+    @pytest.mark.parametrize(
+        "leak",
+        [
+            "O horário não foi confirmado pelas fontes disponíveis.",
+            "O horário não será confirmado pelas fontes.",
+            "O horário não consta nas fontes.",
+            "As fontes não confirmam o horário.",
+            "As fontes disponíveis não confirmam o horário.",
+            "As fontes consultadas não deixam claro o horário.",
+            "As fontes fornecidas mencionam a final, mas não deixam claro o horário.",
+            "O horário está sem confirmação nas fontes.",
+            "Segundo as fontes consultadas, o evento começou ontem.",
+        ],
+    )
+    def test_removes_explicit_checker_source_set_language(self, leak):
+        assert self.strip([leak]) == []
+
+    def test_negative_verdict_without_corrections_does_not_publish(self):
+        generator = ScriptGenerator(web_search=False)
+        generator.searcher = Mock()
+        generator.searcher.search_with_queries.return_value = [
+            {"title": "Report", "url": "https://example.com/report", "body": "Text"}
+        ]
+        generator.searcher.format_context.return_value = "FONTES"
+        original = [
+            "A final ocorreu no domingo.",
+            "O jogo terminou empatado.",
+            "Foi em casa.",
+        ]
+        response = {"verified": False, "corrections": [], "paragraphs": original}
+        with patch.object(
+            ScriptGenerator, "_make_json_api_call", return_value=response
+        ):
+            assert generator._verify_factual_claims(original, "assunto") == []
