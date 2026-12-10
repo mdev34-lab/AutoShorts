@@ -424,24 +424,42 @@ _MONTH_WORDS = frozenset(
 )
 
 
+_SCORE_RE = re.compile(r"^\d{1,2}\s*[-x\u00d7:]\s*\d{1,2}$", re.IGNORECASE)
+_YEAR_RE = re.compile(r"^(?:19|20)\d{2}(?:[/-](?:19|20)?\d{2})?$")
+_ORDINAL_RE = re.compile(r"^\d+[\u00aa\u00ba\u00b0]$")
+
+
 def entity_web_query(query: str) -> str:
     """Entity-only form of a generated web query: no scores, dates or years.
 
     The generated scene query ("Flamengo Palmeiras 1-1 21 novembro 2026")
     asks for a photo whose title repeats the score and date, which real photo
     titles almost never do, so every candidate is wiped and a run with the AI
-    fallback off aborts. Dropping digits and month words keeps the subject
-    entities. The number gates are NOT relaxed: a numberless query still
-    rejects any candidate title that states a year, score or edition
-    (fit_evidence and has_contradictory_number), so only photos whose titles
-    carry no contradicting number can pass. Returns the original query when
-    nothing would be left."""
-    kept = [
-        word
-        for word in (query or "").split()
-        if not re.search(r"\d", word)
-        and _normalize(word.strip(".,;:()")) not in _MONTH_WORDS
-    ]
+    fallback off aborts. Only date-like tokens are dropped: scores ("1-1",
+    "3x0"), years and seasons ("2026", "2025/26"), ordinals ("34a"), month
+    words and the day number right before or after a month. Other digit
+    tokens are names and stay ("Schalke 04", "Mainz 05", "Formula 1"). The number gates are NOT
+    relaxed: a query without those numbers still rejects any candidate title
+    that states a year, score or edition (fit_evidence and
+    has_contradictory_number). Returns the original query when nothing would
+    be left."""
+    words = (query or "").split()
+    norm = [_normalize(w.strip(".,;:()")) for w in words]
+    is_month = [n in _MONTH_WORDS for n in norm]
+    drop = [False] * len(words)
+    for i, word in enumerate(words):
+        bare = word.strip(".,;:()")
+        if is_month[i] or _SCORE_RE.match(bare) or _ORDINAL_RE.match(bare):
+            drop[i] = True
+        elif _YEAR_RE.match(bare):
+            drop[i] = True
+        elif bare.isdigit() and len(bare) <= 2:
+            near_month = (i > 0 and is_month[i - 1]) or (
+                i + 1 < len(words) and is_month[i + 1]
+            )
+            if near_month or (i > 0 and _normalize(words[i - 1]) in {"dia", "day"}):
+                drop[i] = True
+    kept = [w for w, d in zip(words, drop, strict=True) if not d]
     result = " ".join(kept).strip()
     return result or (query or "")
 

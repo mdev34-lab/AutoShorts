@@ -1348,6 +1348,16 @@ class TestEntityWebQuery:
             == "Flamengo torcida Maracanã"
         )
 
+    def test_keeps_digit_bearing_entity_names(self):
+        f = image_sources.entity_web_query
+        assert f("Schalke 04 torcida 2026") == "Schalke 04 torcida"
+        assert f("Mainz 05 estadio novembro") == "Mainz 05 estadio"
+        assert f("Fórmula 1 Interlagos 3x0 34ª rodada") == "Fórmula 1 Interlagos rodada"
+        assert (
+            f("Vasco 1898 São Januário 21 novembro 2025/26")
+            == "Vasco 1898 São Januário"
+        )
+
     def test_never_returns_empty(self):
         assert image_sources.entity_web_query("2026") == "2026"
 
