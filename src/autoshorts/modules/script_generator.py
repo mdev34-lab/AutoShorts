@@ -559,7 +559,7 @@ class ScriptGenerator:
         r"(?:confirmad|verificad|comprovad)[oa]s?|consta(?:m)?)"
         r"|sem\s+confirma[\u00e7c][\u00e3a]o)\s+"
         rf"(?:pelas?|nas?)\s+{_SOURCE_SET}"
-        r"|(?:a\s+fonte|as\s+fontes)(?:\s+(?:fornecidas?|consultadas?|pesquisadas?))?"
+        r"|(?:a\s+fonte|as\s+fontes)(?:\s+(?:dispon[\u00edi]ve(?:l|is)|fornecidas?|consultadas?|pesquisadas?))?"
         r"\s+n[\u00e3a]o\s+confirm(?:a|am)\b"
         r"|(?:a\s+fonte|as\s+fontes)\s+[^.!?;\u2026]*?"
         r"\bn[\u00e3a]o\s+deix(?:a|am)\s+claro"

@@ -1266,6 +1266,7 @@ class TestVerificationLeakage:
             "A federação não deixa claro quando fará o sorteio. A data não foi confirmada pela CBF.",
             "Segundo as fontes fornecidas pela CBF, a final será domingo.",
             "A data não foi confirmada pelas fontes do clube.",
+            "As fontes disponíveis da CBF não confirmam o horário.",
             "O Dr. Silva e J. Arias n\u00e3o foram escalados. O placar foi 1x1.",
         ]
         assert self.strip(clean) == clean
@@ -1321,6 +1322,7 @@ class TestVerificationLeakage:
             "O horário não será confirmado pelas fontes.",
             "O horário não consta nas fontes.",
             "As fontes não confirmam o horário.",
+            "As fontes disponíveis não confirmam o horário.",
             "O horário está sem confirmação nas fontes.",
             "Segundo as fontes consultadas, o evento começou ontem.",
         ],
