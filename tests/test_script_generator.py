@@ -1264,6 +1264,8 @@ class TestVerificationLeakage:
             "A fonte oficial do clube divulgou a lista. O t\u00edtulo ainda n\u00e3o foi "
             "comemorado nas ruas.",
             "A federação não deixa claro quando fará o sorteio. A data não foi confirmada pela CBF.",
+            "Segundo as fontes fornecidas pela CBF, a final será domingo.",
+            "A data não foi confirmada pelas fontes do clube.",
             "O Dr. Silva e J. Arias n\u00e3o foram escalados. O placar foi 1x1.",
         ]
         assert self.strip(clean) == clean
@@ -1307,6 +1309,38 @@ class TestVerificationLeakage:
         generator.searcher.format_context.return_value = "FONTES"
         original = ["O horário não foi confirmado pelas fontes."] * 3
         response = {"verified": True, "corrections": [], "paragraphs": original}
+        with patch.object(
+            ScriptGenerator, "_make_json_api_call", return_value=response
+        ):
+            assert generator._verify_factual_claims(original, "assunto") == []
+
+    @pytest.mark.parametrize(
+        "leak",
+        [
+            "O horário não foi confirmado pelas fontes disponíveis.",
+            "O horário não será confirmado pelas fontes.",
+            "O horário não consta nas fontes.",
+            "As fontes não confirmam o horário.",
+            "O horário está sem confirmação nas fontes.",
+            "Segundo as fontes consultadas, o evento começou ontem.",
+        ],
+    )
+    def test_removes_explicit_checker_source_set_language(self, leak):
+        assert self.strip([leak]) == []
+
+    def test_negative_verdict_without_corrections_does_not_publish(self):
+        generator = ScriptGenerator(web_search=False)
+        generator.searcher = Mock()
+        generator.searcher.search_with_queries.return_value = [
+            {"title": "Report", "url": "https://example.com/report", "body": "Text"}
+        ]
+        generator.searcher.format_context.return_value = "FONTES"
+        original = [
+            "A final ocorreu no domingo.",
+            "O jogo terminou empatado.",
+            "Foi em casa.",
+        ]
+        response = {"verified": False, "corrections": [], "paragraphs": original}
         with patch.object(
             ScriptGenerator, "_make_json_api_call", return_value=response
         ):

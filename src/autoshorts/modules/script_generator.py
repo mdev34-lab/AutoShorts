@@ -477,11 +477,15 @@ class ScriptGenerator:
                 if removed_commentary:
                     corrections_flagged = True
                     corrected = self._validate_paragraphs(corrected)
-                    if corrected:
-                        corrected_best = corrected
                 prev_count = len(corrected)
                 corrections = data.get("corrections") or []
-                is_verified = data.get("verified", False)
+                is_verified = data.get("verified")
+                if is_verified is False:
+                    corrections_flagged = True
+                    if not corrections:
+                        # An explicit negative verdict without corrections does
+                        # not identify a repaired script we can safely narrate.
+                        corrected = []
                 if corrections:
                     corrections_flagged = True
                     log(
@@ -496,8 +500,10 @@ class ScriptGenerator:
                     corrected = self._validate_paragraphs(corrected)
                     if corrected:
                         corrected_best = corrected
-                elif is_verified:
+                elif is_verified is True:
                     log("Fact verification: all claims match sources", "SUCCESS")
+                if removed_commentary and corrected:
+                    corrected_best = corrected
                 if corrected and len(corrected) >= 3:
                     return self._ensure_paragraph_count(corrected, target_count)
                 log(
@@ -540,15 +546,24 @@ class ScriptGenerator:
     # verification (what sources did or did not confirm) instead of the story.
     # Deliberately narrow: ordinary attribution ("segundo a CBF"), qualified
     # claims ("cerca de 70 mil") and the word "fonte" alone are never matched.
+    _SOURCE_SET = (
+        r"fontes?(?:\s+(?:dispon[\u00edi]ve(?:l|is)|fornecidas?|consultadas?|"
+        r"pesquisadas?))?\s*(?=[.!?;,:\u2026]|$)"
+    )
     _VERIFICATION_LEAK = re.compile(
         r"\b(?:"
-        r"fontes?\s+(?:fornecidas?|consultadas?|pesquisadas?)"
-        r"|(?:n[\u00e3a]o\s+(?:foi|foram|est[\u00e1a]|est[\u00e3a]o)\s+"
-        r"(?:\w+\s+){0,2}?(?:confirmad|verificad|comprovad)[oa]s?\s+"
-        r"(?:pelas?|nas?)\s+fontes?\s*(?=[.!?;,:\u2026]|$))"
+        r"(?:segundo|de\s+acordo\s+com)\s+as\s+fontes\s+"
+        r"(?:fornecidas|consultadas|pesquisadas)\s*(?=[,;:]|$)"
+        r"|(?:n[\u00e3a]o\s+(?:(?:foi|foram|est[\u00e1a]|est[\u00e3a]o|"
+        r"ser[\u00e1a]|ser[\u00e3a]o)\s+(?:\w+\s+){0,2}?"
+        r"(?:confirmad|verificad|comprovad)[oa]s?|consta(?:m)?)"
+        r"|sem\s+confirma[\u00e7c][\u00e3a]o)\s+"
+        rf"(?:pelas?|nas?)\s+{_SOURCE_SET}"
+        r"|(?:a\s+fonte|as\s+fontes)(?:\s+(?:fornecidas?|consultadas?|pesquisadas?))?"
+        r"\s+n[\u00e3a]o\s+confirm(?:a|am)\b"
         r"|(?:a\s+fonte|as\s+fontes)\s+[^.!?;\u2026]*?"
         r"\bn[\u00e3a]o\s+deix(?:a|am)\s+claro"
-        r")\b",
+        r")",
         re.IGNORECASE,
     )
 
