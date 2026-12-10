@@ -564,8 +564,9 @@ class ScriptGenerator:
         rf"(?:pelas?|nas?)\s+{_SOURCE_SET}"
         r"|(?:a\s+fonte|as\s+fontes)(?:\s+(?:dispon[\u00edi]ve(?:l|is)|fornecidas?|consultadas?|pesquisadas?))?"
         r"\s+n[\u00e3a]o\s+confirm(?:a|am)\b"
-        r"|(?:a\s+fonte|as\s+fontes)\s+[^.!?;\u2026]*?"
-        r"\bn[\u00e3a]o\s+deix(?:a|am)\s+claro"
+        r"|(?:a\s+fonte|as\s+fontes)(?:\s+(?:dispon[\u00edi]ve(?:l|is)|fornecidas?|consultadas?|pesquisadas?))?"
+        r"\s+(?:mencion(?:a|am)\s+[^.!?;\u2026]*?,\s*mas\s+)?"
+        r"n[\u00e3a]o\s+deix(?:a|am)\s+claro\b"
         r")",
         re.IGNORECASE,
     )
