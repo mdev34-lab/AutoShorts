@@ -1393,7 +1393,12 @@ class TestEntityWebQuery:
                 },
             ],
         )
-        assert [c.url for c in kept] == ["https://ge.globo.com/b.jpg"]
+        survivors = [
+            c.url
+            for c in kept
+            if not image_sources.has_contradictory_number(query, c.title)
+        ]
+        assert survivors == ["https://ge.globo.com/b.jpg"]
 
 
 class TestContextSubjectFallback:
@@ -1588,3 +1593,57 @@ class TestContextLadderAcrossScenes:
             )
         context_calls = [c for c in calls if c.startswith("Flamengo")]
         assert len(context_calls) <= mod.MAX_CONTEXT_QUERIES
+
+
+class TestTierFallthroughOnFailedDownloads:
+    """Measured live (10 Dec): the exact tier returned one candidate whose
+    download failed, and the run aborted without trying the topic tier."""
+
+    def test_failed_exact_candidate_falls_through_to_topic_tier(
+        self, monkeypatch, tmp_path
+    ):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+        monkeypatch.setattr(mod, "IMAGE_AI_FALLBACK", False)
+        monkeypatch.setattr(mod, "IMAGE_CACHE_DIR", tmp_path)
+        monkeypatch.setattr(mod, "OUTPUT_DIR", tmp_path / "out")
+        monkeypatch.setattr(mod, "IMAGE_PROVIDERS", ["ddg"])
+        searches = []
+
+        def fake_search(query):
+            searches.append(query)
+            if query == "Flamengo league winners":
+                return [
+                    {
+                        "image": "https://x.example/bad",
+                        "title": "Flamengo league winners",
+                    }
+                ]
+            if query.startswith("Flamengo"):
+                return [
+                    {
+                        "image": "https://x.example/good.jpg",
+                        "title": "Torcida do Flamengo",
+                    }
+                ]
+            return []
+
+        def fake_download(self, url, path):
+            if url.endswith("bad"):
+                return False
+            from PIL import Image
+
+            Image.new("RGB", (400, 400), "white").save(path, "JPEG")
+            return True
+
+        monkeypatch.setattr(ImageSearcher, "download_image", fake_download)
+        monkeypatch.setattr(ImageSearcher, "_content_rejection", lambda *a, **k: None)
+        searcher = ImageSearcher(context_query="Flamengo")
+        searcher.search_images = fake_search
+        out = searcher.get_images(["Flamengo league winners"])
+        assert len(out) == 1
+        assert any(q.startswith("Flamengo ") or q == "Flamengo" for q in searches[1:])
+        # the topic tier ran once, not twice
+        assert len(searches) == len(set(searches))

@@ -84,6 +84,7 @@ class ImageSearcher:
     ):
         self.context_query = (context_query or "").strip()
         self._used_context_urls: set[str] = set()
+        self._context_ran_for: str | None = None
         self.target_width = target_width
         self.target_height = target_height
         self.safesearch = safesearch
@@ -318,61 +319,77 @@ class ImageSearcher:
                     )
                     candidates = []
             downloaded = False
-            for candidate in candidates:
-                url = candidate.url
-                if not url:
-                    continue
-                # Without the opt-in a web image needs verified reuse rights AND
-                # a passing pictured-subject check on the downloaded pixels.
-                if not candidate.license and not ALLOW_UNVERIFIED_IMAGES:
-                    log(
-                        f"  Skipping {candidate.provider} image without verified "
-                        "reuse rights (set ALLOW_UNVERIFIED_IMAGES=1 to opt in)",
-                        "WARNING",
-                    )
-                    continue
-                temp_path = (
-                    IMAGE_CACHE_DIR
-                    / f"dl_{cache_key}_{hashlib.md5(url.encode()).hexdigest()[:8]}.jpg"
-                )
-                if self.download_image(url, temp_path):
-                    try:
-                        with Image.open(temp_path) as check:
-                            actual_w, actual_h = check.size
-                        if actual_w < 100 or actual_h < 100:
-                            log(
-                                f"  Downloaded image too small ({actual_w}×{actual_h}), skipping",
-                                "WARNING",
-                            )
-                            temp_path.unlink(missing_ok=True)
-                            continue
-                        reason = self._content_rejection(temp_path, prompt)
-                        if reason:
-                            log(
-                                f"  Rejected by pixel content check: {reason}",
-                                "WARNING",
-                            )
-                            temp_path.unlink(missing_ok=True)
-                            continue
-                        self.resize_to_fill(temp_path, cached_path)
-                        temp_path.unlink(missing_ok=True)
-                        img_paths.append(str(cached_path))
-                        if candidate.fit_evidence.startswith("context-query:"):
-                            self._used_context_urls.add(candidate.url)
-                        self._write_provenance_sidecar(cached_path, candidate, prompt)
+            # A tier whose candidates all fail to download or pass the pixel
+            # check falls through to the topic-subject tier (same opt-in, same
+            # checks) instead of aborting while fresh candidates remain.
+            pending = candidates
+            tried_context = getattr(self, "_context_ran_for", None) == prompt or any(
+                c.fit_evidence.startswith("context-query:") for c in candidates
+            )
+            while True:
+                for candidate in pending:
+                    url = candidate.url
+                    if not url:
+                        continue
+                    # Without the opt-in a web image needs verified reuse rights AND
+                    # a passing pictured-subject check on the downloaded pixels.
+                    if not candidate.license and not ALLOW_UNVERIFIED_IMAGES:
                         log(
-                            f"  Downloaded & processed: {cached_path.name} "
-                            f"({candidate.provider}, license: "
-                            f"{candidate.license or 'unverified'}, "
-                            f"fit: {candidate.fit_evidence})",
-                            "INFO",
+                            f"  Skipping {candidate.provider} image without verified "
+                            "reuse rights (set ALLOW_UNVERIFIED_IMAGES=1 to opt in)",
+                            "WARNING",
                         )
-                        downloaded = True
-                        break
-                    except Exception as e:
-                        log(f"  Resize failed: {e}", "WARNING")
-                        temp_path.unlink(missing_ok=True)
+                        continue
+                    temp_path = (
+                        IMAGE_CACHE_DIR
+                        / f"dl_{cache_key}_{hashlib.md5(url.encode()).hexdigest()[:8]}.jpg"
+                    )
+                    if self.download_image(url, temp_path):
+                        try:
+                            with Image.open(temp_path) as check:
+                                actual_w, actual_h = check.size
+                            if actual_w < 100 or actual_h < 100:
+                                log(
+                                    f"  Downloaded image too small ({actual_w}×{actual_h}), skipping",
+                                    "WARNING",
+                                )
+                                temp_path.unlink(missing_ok=True)
+                                continue
+                            reason = self._content_rejection(temp_path, prompt)
+                            if reason:
+                                log(
+                                    f"  Rejected by pixel content check: {reason}",
+                                    "WARNING",
+                                )
+                                temp_path.unlink(missing_ok=True)
+                                continue
+                            self.resize_to_fill(temp_path, cached_path)
+                            temp_path.unlink(missing_ok=True)
+                            img_paths.append(str(cached_path))
+                            if candidate.fit_evidence.startswith("context-query:"):
+                                self._used_context_urls.add(candidate.url)
+                            self._write_provenance_sidecar(
+                                cached_path, candidate, prompt
+                            )
+                            log(
+                                f"  Downloaded & processed: {cached_path.name} "
+                                f"({candidate.provider}, license: "
+                                f"{candidate.license or 'unverified'}, "
+                                f"fit: {candidate.fit_evidence})",
+                                "INFO",
+                            )
+                            downloaded = True
+                            break
+                        except Exception as e:
+                            log(f"  Resize failed: {e}", "WARNING")
+                            temp_path.unlink(missing_ok=True)
 
+                if downloaded or tried_context or not ALLOW_UNVERIFIED_IMAGES:
+                    break
+                tried_context = True
+                pending = self._context_candidates(prompt)
+                if not pending:
+                    break
             if not downloaded:
                 if not IMAGE_AI_FALLBACK:
                     log(
@@ -589,6 +606,7 @@ class ImageSearcher:
         ctx = self.context_query
         if not ctx or ctx == query:
             return []
+        self._context_ran_for = query
         ctx_tokens = {image_sources._normalize(t) for t in ctx.split()}
         extras = [
             word
