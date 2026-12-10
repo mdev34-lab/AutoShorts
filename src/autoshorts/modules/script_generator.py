@@ -278,9 +278,12 @@ class ScriptGenerator:
         Output ONLY a JSON object with one key:
         'images': Array of {num_images} objects, each with:
           - 'web_query': short (3-8 word) search query for finding REAL photos on the web.
-            CRITICAL: Include context qualifiers like year, league/country, team name, event name.
+            CRITICAL: Include context qualifiers like league/country, team name, event name.
+            Do NOT put scores, dates, months or years in 'web_query': photo titles almost
+            never repeat them, so the search finds nothing. Use only names (teams, players,
+            stadiums, trophies).
             NEVER use a generic descriptor alone (e.g. "jogador comemorando") without the team/league context.
-            Example: "Corinthians Neo Quimica Arena torcida 2024" instead of "stadium crowd".
+            Example: "Corinthians Neo Quimica Arena torcida" instead of "stadium crowd".
             Use concrete nouns and the specific subject from the story.
             NO descriptive adjectives, NO filler words.
           - 'ai_prompt': detailed English prompt for an AI image generator.

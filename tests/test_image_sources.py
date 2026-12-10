@@ -1330,3 +1330,48 @@ class TestNoSeparatorGetImagesKnobOff:
 
         assert calls == [query]
         spy.assert_not_called()
+
+
+class TestEntityWebQuery:
+    """Production blocker (10 Dec): generated scene queries carried the score
+    and date, so every DDG candidate was wiped and the run aborted."""
+
+    def test_drops_score_date_and_year_keeps_entities(self):
+        assert (
+            image_sources.entity_web_query("Flamengo Palmeiras 1-1 21 novembro 2026")
+            == "Flamengo Palmeiras"
+        )
+
+    def test_keeps_query_without_numbers_unchanged(self):
+        assert (
+            image_sources.entity_web_query("Flamengo torcida Maracanã")
+            == "Flamengo torcida Maracanã"
+        )
+
+    def test_never_returns_empty(self):
+        assert image_sources.entity_web_query("2026") == "2026"
+
+    def test_numberless_query_still_rejects_dated_titles(self):
+        query = image_sources.entity_web_query(
+            "Flamengo Palmeiras 1-1 21 novembro 2026"
+        )
+        assert image_sources.has_contradictory_number(
+            query, "Flamengo x Palmeiras 2019"
+        )
+        assert image_sources.has_contradictory_number(query, "Flamengo 3x0 Palmeiras")
+        assert not image_sources.has_contradictory_number(
+            query, "Torcida do Flamengo e Palmeiras no Maracanã"
+        )
+        assert image_sources.filter_ddg_results(
+            query,
+            [
+                {
+                    "image": "https://ge.globo.com/a.jpg",
+                    "title": "Flamengo x Palmeiras 2019",
+                },
+                {
+                    "image": "https://ge.globo.com/b.jpg",
+                    "title": "Flamengo Palmeiras jogo no Maracanã",
+                },
+            ],
+        )

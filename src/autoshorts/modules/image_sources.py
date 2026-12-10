@@ -416,6 +416,36 @@ def retry_subject_query(query: str, max_tokens: int = 3) -> str:
     return " ".join(result[:max_tokens])
 
 
+_MONTH_WORDS = frozenset(
+    """janeiro fevereiro marco abril maio junho julho agosto setembro outubro
+    novembro dezembro january february march april may june july august
+    september october november december enero febrero mayo junio julio
+    septiembre octubre noviembre diciembre""".split()
+)
+
+
+def entity_web_query(query: str) -> str:
+    """Entity-only form of a generated web query: no scores, dates or years.
+
+    The generated scene query ("Flamengo Palmeiras 1-1 21 novembro 2026")
+    asks for a photo whose title repeats the score and date, which real photo
+    titles almost never do, so every candidate is wiped and a run with the AI
+    fallback off aborts. Dropping digits and month words keeps the subject
+    entities. The number gates are NOT relaxed: a numberless query still
+    rejects any candidate title that states a year, score or edition
+    (fit_evidence and has_contradictory_number), so only photos whose titles
+    carry no contradicting number can pass. Returns the original query when
+    nothing would be left."""
+    kept = [
+        word
+        for word in (query or "").split()
+        if not re.search(r"\d", word)
+        and _normalize(word.strip(".,;:()")) not in _MONTH_WORDS
+    ]
+    result = " ".join(kept).strip()
+    return result or (query or "")
+
+
 def has_contradictory_number(full_query: str, title: str) -> bool:
     """True when the title states a number the full prompt does not contain.
 

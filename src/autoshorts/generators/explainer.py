@@ -51,6 +51,7 @@ from ..modules import (
     log,
     setup_directories,
 )
+from ..modules.image_sources import entity_web_query
 
 
 class ExplainerGenerator:
@@ -198,7 +199,7 @@ class ExplainerGenerator:
             )
 
         if self.image_source == "web":
-            queries = [p["web_query"] for p in paired]
+            queries = [entity_web_query(p["web_query"]) for p in paired]
             searcher = ImageSearcher()
             return searcher.get_images(queries)
 
