@@ -464,6 +464,18 @@ def entity_web_query(query: str) -> str:
     return result or (query or "")
 
 
+def context_query_from_subject(subject: str | None, max_names: int = 2) -> str:
+    """Name-only context query from the video subject: the leading capitalized
+    words with dates and scores removed ("Flamengo campeao brasileiro 2026"
+    gives "Flamengo"). Empty when the subject names nothing."""
+    names = [
+        word.strip(".,;:()")
+        for word in entity_web_query(subject or "").split()
+        if word[:1].isupper() and not any(ch.isdigit() for ch in word)
+    ]
+    return " ".join(names[:max_names])
+
+
 def has_contradictory_number(full_query: str, title: str) -> bool:
     """True when the title states a number the full prompt does not contain.
 

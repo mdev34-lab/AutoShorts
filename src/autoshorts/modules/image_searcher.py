@@ -76,7 +76,10 @@ class ImageSearcher:
         min_width: int = IMAGE_MIN_WIDTH,
         min_height: int = IMAGE_MIN_HEIGHT,
         max_per_query: int = IMAGE_SEARCH_PER_QUERY,
+        context_query: str | None = None,
     ):
+        self.context_query = (context_query or "").strip()
+        self._used_context_urls: set[str] = set()
         self.target_width = target_width
         self.target_height = target_height
         self.safesearch = safesearch
@@ -202,6 +205,16 @@ class ImageSearcher:
     @staticmethod
     def _sidecar_path(image_path: Path) -> Path:
         return image_path.with_suffix(".credits.json")
+
+    @classmethod
+    def _is_context_photo(cls, image_path: Path) -> bool:
+        """True when the sidecar says the photo came from the topic-subject
+        tier (readable even when the record is otherwise incomplete)."""
+        try:
+            data = json.loads(cls._sidecar_path(image_path).read_text("utf-8"))
+            return str(data.get("fit", "")).startswith("context-query:")
+        except Exception:
+            return False
 
     @classmethod
     def _read_sidecar(cls, image_path: Path) -> dict | None:
@@ -340,6 +353,8 @@ class ImageSearcher:
                         self.resize_to_fill(temp_path, cached_path)
                         temp_path.unlink(missing_ok=True)
                         img_paths.append(str(cached_path))
+                        if candidate.fit_evidence.startswith("context-query:"):
+                            self._used_context_urls.add(candidate.url)
                         self._write_provenance_sidecar(cached_path, candidate, prompt)
                         log(
                             f"  Downloaded & processed: {cached_path.name} "
@@ -437,9 +452,16 @@ class ImageSearcher:
                 name = Path(p).name
                 if record is None:
                     needs_review += 1
+                    note = (
+                        "\nScope: generic photo of the video's subject; NOT "
+                        "verified to show the scene or event it illustrates. "
+                        "Do not caption it as that event."
+                        if cls._is_context_photo(Path(p))
+                        else ""
+                    )
                     blocks.append(
                         f"{name}\nUNVERIFIED: no valid provenance record; "
-                        "review before publishing"
+                        f"review before publishing{note}"
                     )
                     continue
                 if record["kind"] == "ai":
@@ -465,6 +487,12 @@ class ImageSearcher:
                 ]
                 if record.get("license_url"):
                     lines.append(f"License URL: {record['license_url']}")
+                if str(record.get("fit", "")).startswith("context-query:"):
+                    lines.append(
+                        "Scope: generic photo of the video's subject; NOT "
+                        "verified to show the scene or event it illustrates. "
+                        "Do not caption it as that event."
+                    )
                 lines.append(f"Changes: {record['modification']}")
                 blocks.append("\n".join(lines))
             status = (
@@ -509,6 +537,14 @@ class ImageSearcher:
         matched = image_sources.filter_ddg_results(query, raw)
         if matched or not ALLOW_UNVERIFIED_IMAGES:
             return matched
+        kept = self._short_retry_candidates(query)
+        if kept:
+            return kept
+        return self._context_candidates(query)
+
+    def _short_retry_candidates(
+        self, query: str
+    ) -> list[image_sources.SourceCandidate]:
         short = image_sources.retry_subject_query(query)
         if not short or short == query:
             return []
@@ -536,6 +572,36 @@ class ImageSearcher:
         for candidate in kept:
             candidate.fit_evidence = (
                 f"short-query:'{short}' via {candidate.fit_evidence}"
+            )
+        return kept
+
+    def _context_candidates(self, query: str) -> list[image_sources.SourceCandidate]:
+        """Last, bounded tier when the exact scene found nothing: a photo of the
+        video's own named subject (team, person), grounded in the topic and
+        never in the scene text. Same fit and number gates and the same
+        opt-in as the short retry. Each candidate is labeled as a generic
+        subject photo that is NOT verified to show this scene or event, and an
+        image already used in this run is never served again."""
+        ctx = self.context_query
+        if not ctx or ctx == query:
+            return []
+        log(
+            f"  No scene-specific photo found; trying the topic subject '{ctx}' "
+            "(generic photo, not the specific scene)",
+            "INFO",
+        )
+        raw = [r for r in self.search_images(ctx) if not self._is_nsfw(r)]
+        found = image_sources.filter_ddg_results(ctx, raw)
+        kept = [
+            c
+            for c in found
+            if c.url not in self._used_context_urls
+            and not image_sources.has_contradictory_number(query, c.title)
+        ]
+        for candidate in kept:
+            candidate.fit_evidence = (
+                f"context-query:'{ctx}' generic subject photo, not verified "
+                f"to show the scene '{query[:60]}'; via {candidate.fit_evidence}"
             )
         return kept
 

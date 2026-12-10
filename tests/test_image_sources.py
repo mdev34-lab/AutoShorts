@@ -1385,3 +1385,123 @@ class TestEntityWebQuery:
                 },
             ],
         )
+
+
+class TestContextSubjectFallback:
+    """Production blocker (10 Dec): "Samuel Lino Flamengo Palmeiras gol" found
+    nothing and aborted the run. The last tier searches the video subject, is
+    labeled as a generic photo and never serves the same image twice."""
+
+    SCENE = "Samuel Lino Flamengo Palmeiras gol"
+
+    def _searcher(self, monkeypatch, opt_in, fake_search, context="Flamengo"):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", opt_in)
+        searcher = ImageSearcher(context_query=context)
+        return (
+            searcher,
+            patch("autoshorts.modules.image_searcher.IMAGE_PROVIDERS", ["ddg"]),
+            patch.object(searcher, "search_images", side_effect=fake_search),
+        )
+
+    @staticmethod
+    def _fake(calls, ctx_results):
+        def fake_search(query):
+            calls.append(query)
+            return ctx_results if query == "Flamengo" else []
+
+        return fake_search
+
+    def test_context_query_from_subject_keeps_names_only(self):
+        f = image_sources.context_query_from_subject
+        assert f("Flamengo campeão brasileiro 2026") == "Flamengo"
+        assert f("Santos x Botafogo rebaixado 4x0") == "Santos Botafogo"
+        assert f("o título de 2026") == ""
+        assert f(None) == ""
+
+    def test_context_tier_returns_labeled_generic_photo(self, monkeypatch):
+        calls = []
+        results = [
+            {
+                "image": "https://ge.globo.com/a.jpg",
+                "title": "Torcida do Flamengo no Maracanã",
+            }
+        ]
+        searcher, providers, search = self._searcher(
+            monkeypatch, True, self._fake(calls, results)
+        )
+        with providers, search:
+            out = searcher._candidates(self.SCENE)
+        assert calls[-1] == "Flamengo"
+        assert [c.url for c in out] == ["https://ge.globo.com/a.jpg"]
+        assert out[0].fit_evidence.startswith("context-query:'Flamengo'")
+        assert "not verified" in out[0].fit_evidence
+
+    def test_context_tier_needs_the_opt_in(self, monkeypatch):
+        calls = []
+        results = [
+            {"image": "https://ge.globo.com/a.jpg", "title": "Torcida do Flamengo"}
+        ]
+        searcher, providers, search = self._searcher(
+            monkeypatch, False, self._fake(calls, results)
+        )
+        with providers, search:
+            assert searcher._candidates(self.SCENE) == []
+        assert "Flamengo" not in calls
+
+    def test_context_tier_keeps_the_number_gate(self, monkeypatch):
+        calls = []
+        results = [
+            {
+                "image": "https://ge.globo.com/a.jpg",
+                "title": "Flamengo campeão em 2019",
+            },
+            {"image": "https://ge.globo.com/b.jpg", "title": "Flamengo vence por 3x0"},
+        ]
+        searcher, providers, search = self._searcher(
+            monkeypatch, True, self._fake(calls, results)
+        )
+        with providers, search:
+            assert searcher._candidates(self.SCENE) == []
+
+    def test_context_tier_never_reuses_an_accepted_image(self, monkeypatch):
+        calls = []
+        results = [
+            {"image": "https://ge.globo.com/a.jpg", "title": "Torcida do Flamengo"}
+        ]
+        searcher, providers, search = self._searcher(
+            monkeypatch, True, self._fake(calls, results)
+        )
+        searcher._used_context_urls.add("https://ge.globo.com/a.jpg")
+        with providers, search:
+            assert searcher._candidates(self.SCENE) == []
+
+    def test_no_context_means_no_extra_search(self, monkeypatch):
+        calls = []
+        searcher, providers, search = self._searcher(
+            monkeypatch, True, self._fake(calls, []), context=""
+        )
+        with providers, search:
+            assert searcher._candidates(self.SCENE) == []
+        assert "Flamengo" not in calls
+
+    def test_credits_say_the_photo_is_not_the_event(self, tmp_path):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        img = tmp_path / "x.jpg"
+        img.write_bytes(b"x")
+        cand = image_sources.SourceCandidate(
+            url="https://ge.globo.com/a.jpg",
+            provider="ddg",
+            fit_evidence="context-query:'Flamengo' generic subject photo",
+            title="Torcida do Flamengo",
+        )
+        ImageSearcher._write_provenance_sidecar(img, cand, "Samuel Lino gol")
+        with patch.object(mod, "OUTPUT_DIR", tmp_path / "out"):
+            ImageSearcher._write_credits_file([str(img)])
+            text = next((tmp_path / "out").glob("*")).read_text(encoding="utf-8")
+        assert "NOT verified to show the scene" in text
+        assert "UNVERIFIED" in text
