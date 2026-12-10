@@ -1447,7 +1447,7 @@ class TestContextSubjectFallback:
             monkeypatch, True, self._fake(calls, results)
         )
         with providers, search:
-            out = searcher._candidates(self.SCENE)
+            out = next(searcher._context_candidate_batches(self.SCENE), [])
         assert calls[-1] == "Flamengo"
         assert [c.url for c in out] == ["https://ge.globo.com/a.jpg"]
         assert out[0].fit_evidence.startswith("context-query:'Flamengo'")
@@ -1462,7 +1462,7 @@ class TestContextSubjectFallback:
             monkeypatch, False, self._fake(calls, results)
         )
         with providers, search:
-            assert searcher._candidates(self.SCENE) == []
+            assert next(searcher._context_candidate_batches(self.SCENE), []) == []
         assert "Flamengo" not in calls
 
     def test_context_tier_keeps_the_number_gate(self, monkeypatch):
@@ -1478,7 +1478,7 @@ class TestContextSubjectFallback:
             monkeypatch, True, self._fake(calls, results)
         )
         with providers, search:
-            assert searcher._candidates(self.SCENE) == []
+            assert next(searcher._context_candidate_batches(self.SCENE), []) == []
 
     def test_context_tier_never_reuses_an_accepted_image(self, monkeypatch):
         calls = []
@@ -1490,7 +1490,7 @@ class TestContextSubjectFallback:
         )
         searcher._used_context_urls.add("https://ge.globo.com/a.jpg")
         with providers, search:
-            assert searcher._candidates(self.SCENE) == []
+            assert next(searcher._context_candidate_batches(self.SCENE), []) == []
 
     def test_no_context_means_no_extra_search(self, monkeypatch):
         calls = []
@@ -1498,7 +1498,7 @@ class TestContextSubjectFallback:
             monkeypatch, True, self._fake(calls, []), context=""
         )
         with providers, search:
-            assert searcher._candidates(self.SCENE) == []
+            assert next(searcher._context_candidate_batches(self.SCENE), []) == []
         assert "Flamengo" not in calls
 
     def test_credits_say_the_photo_is_not_the_event(self, tmp_path):
@@ -1561,7 +1561,7 @@ class TestContextLadderAcrossScenes:
             patch.object(searcher, "search_images", side_effect=fake_search),
         ):
             for scene in self.SCENES:
-                out = searcher._candidates(scene)
+                out = next(searcher._context_candidate_batches(scene), [])
                 assert out, scene
                 chosen = out[0]
                 assert chosen.url not in used
@@ -1586,8 +1586,10 @@ class TestContextLadderAcrossScenes:
             ),
         ):
             assert (
-                searcher._candidates(
-                    "Samuel Lino Flamengo Palmeiras gol atacante craque"
+                list(
+                    searcher._context_candidate_batches(
+                        "Samuel Lino Flamengo Palmeiras gol atacante craque"
+                    )
                 )
                 == []
             )
@@ -1647,3 +1649,90 @@ class TestTierFallthroughOnFailedDownloads:
         assert any(q.startswith("Flamengo ") or q == "Flamengo" for q in searches[1:])
         # the topic tier ran once, not twice
         assert len(searches) == len(set(searches))
+
+    @pytest.mark.parametrize("rejection", ["fit_or_used", "download", "pixels"])
+    def test_context_variants_continue_until_a_fresh_photo_is_admitted(
+        self, monkeypatch, tmp_path, rejection
+    ):
+        from autoshorts.modules import image_searcher as mod
+
+        scene = "Flamengo Maracanã cerimônia título torcida"
+        previous = "Flamengo Maracanã comemoração popular"
+        used_url = "https://x.example/used.jpg"
+        next_url = "https://x.example/next.jpg"
+        failed_url = "https://x.example/rejected.jpg"
+        downloads = []
+        pixel_checks = []
+        searches = []
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+        monkeypatch.setattr(mod, "IMAGE_AI_FALLBACK", False)
+        monkeypatch.setattr(mod, "IMAGE_CACHE_DIR", tmp_path)
+        monkeypatch.setattr(mod, "OUTPUT_DIR", tmp_path / "out")
+        monkeypatch.setattr(mod, "IMAGE_PROVIDERS", ["ddg"])
+        searcher = mod.ImageSearcher(context_query="Flamengo")
+
+        def search(query):
+            searches.append(query)
+            if query == "Flamengo comemoração":
+                return [{"image": used_url, "title": "Flamengo comemoração"}]
+            if query == "Flamengo cerimônia":
+                results = [
+                    {"image": used_url, "title": "Flamengo cerimônia"},
+                    {
+                        "image": "https://x.example/off-topic.jpg",
+                        "title": "Palmeiras cerimônia",
+                    },
+                    {
+                        "image": "https://x.example/dated.jpg",
+                        "title": "Flamengo cerimônia 2019",
+                    },
+                ]
+                if rejection != "fit_or_used":
+                    results.append({"image": failed_url, "title": "Flamengo cerimônia"})
+                return results
+            if query == "Flamengo título":
+                return [{"image": next_url, "title": "Flamengo título"}]
+            return []
+
+        def download(url, path):
+            downloads.append(url)
+            if url == failed_url and rejection == "download":
+                return False
+            Image.new("RGB", (400, 400), "red" if url == failed_url else "white").save(
+                path
+            )
+            return True
+
+        def check(path, prompt):
+            pixel_checks.append(prompt)
+            with Image.open(path) as image:
+                return (
+                    "fixture: data graphic" if image.getpixel((0, 0))[1] < 128 else None
+                )
+
+        monkeypatch.setattr(searcher, "search_images", search)
+        monkeypatch.setattr(searcher, "download_image", download)
+        monkeypatch.setattr(searcher, "_content_rejection", check)
+        paths = searcher.get_images([previous, scene])
+        assert searches == [
+            previous,
+            "Flamengo comemoração",
+            scene,
+            "Flamengo cerimônia",
+            "Flamengo título",
+        ]
+        assert downloads == [
+            used_url,
+            *([failed_url] if rejection != "fit_or_used" else []),
+            next_url,
+        ]
+        assert pixel_checks == [
+            previous,
+            *([scene] if rejection == "pixels" else []),
+            scene,
+        ]
+        assert len(set(paths)) == 2
+        sidecar = searcher._sidecar_path(Path(paths[-1]))
+        record = json.loads(sidecar.read_text())
+        assert record["image_url"] == next_url
+        assert record["fit"].startswith("context-query:'Flamengo título'")

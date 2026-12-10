@@ -2,6 +2,8 @@ import hashlib
 import json
 import random
 import re
+from collections.abc import Iterator
+from itertools import chain
 from pathlib import Path
 from urllib.parse import quote
 
@@ -84,7 +86,6 @@ class ImageSearcher:
     ):
         self.context_query = (context_query or "").strip()
         self._used_context_urls: set[str] = set()
-        self._context_ran_for: str | None = None
         self.target_width = target_width
         self.target_height = target_height
         self.safesearch = safesearch
@@ -319,14 +320,11 @@ class ImageSearcher:
                     )
                     candidates = []
             downloaded = False
-            # A tier whose candidates all fail to download or pass the pixel
-            # check falls through to the topic-subject tier (same opt-in, same
-            # checks) instead of aborting while fresh candidates remain.
-            pending = candidates
-            tried_context = getattr(self, "_context_ran_for", None) == prompt or any(
-                c.fit_evidence.startswith("context-query:") for c in candidates
-            )
-            while True:
+            # Ask for the next contextual batch only when no image has passed
+            # the download and pixel checks in the current batch.
+            for pending in chain(
+                (candidates,), self._context_candidate_batches(prompt)
+            ):
                 for candidate in pending:
                     url = candidate.url
                     if not url:
@@ -384,11 +382,7 @@ class ImageSearcher:
                             log(f"  Resize failed: {e}", "WARNING")
                             temp_path.unlink(missing_ok=True)
 
-                if downloaded or tried_context or not ALLOW_UNVERIFIED_IMAGES:
-                    break
-                tried_context = True
-                pending = self._context_candidates(prompt)
-                if not pending:
+                if downloaded:
                     break
             if not downloaded:
                 if not IMAGE_AI_FALLBACK:
@@ -558,10 +552,7 @@ class ImageSearcher:
         matched = image_sources.filter_ddg_results(query, raw)
         if matched or not ALLOW_UNVERIFIED_IMAGES:
             return matched
-        kept = self._short_retry_candidates(query)
-        if kept:
-            return kept
-        return self._context_candidates(query)
+        return self._short_retry_candidates(query)
 
     def _short_retry_candidates(
         self, query: str
@@ -596,17 +587,17 @@ class ImageSearcher:
             )
         return kept
 
-    def _context_candidates(self, query: str) -> list[image_sources.SourceCandidate]:
-        """Last, bounded tier when the exact scene found nothing: a photo of the
-        video's own named subject (team, person), grounded in the topic and
-        never in the scene text. Same fit and number gates and the same
-        opt-in as the short retry. Each candidate is labeled as a generic
-        subject photo that is NOT verified to show this scene or event, and an
-        image already used in this run is never served again."""
-        ctx = self.context_query
-        if not ctx or ctx == query:
-            return []
-        self._context_ran_for = query
+    def _context_candidate_batches(
+        self, query: str
+    ) -> Iterator[list[image_sources.SourceCandidate]]:
+        """Yield one batch at a time, for a bounded list of topic variants.
+
+        Identical opt-in, fit, number and reused-URL gates apply to each
+        variant. These photos illustrate the subject, not the specific scene.
+        """
+        ctx = getattr(self, "context_query", "")
+        if not ALLOW_UNVERIFIED_IMAGES or not ctx or ctx == query:
+            return
         ctx_tokens = {image_sources._normalize(t) for t in ctx.split()}
         extras = [
             word
@@ -640,8 +631,7 @@ class ImageSearcher:
                     f"verified to show the scene '{query[:60]}'; via "
                     f"{candidate.fit_evidence}"
                 )
-            return kept
-        return []
+            yield kept
 
     def _commons_candidates(self, query: str) -> list[image_sources.SourceCandidate]:
         return image_sources.search_commons(
