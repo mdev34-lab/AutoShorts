@@ -1358,6 +1358,14 @@ class TestEntityWebQuery:
             == "Vasco 1898 São Januário"
         )
 
+    def test_portuguese_and_english_date_forms(self):
+        f = image_sources.entity_web_query
+        assert f("Flamengo Palmeiras 21 de novembro de 2026") == "Flamengo Palmeiras"
+        assert f("Flamengo Palmeiras 1 a 1 hoje") == "Flamengo Palmeiras hoje"
+        assert f("Flamengo Palmeiras November 21st 2026") == "Flamengo Palmeiras"
+        assert f("Atlético de Madrid 2026") == "Atlético de Madrid"
+        assert f("Copa do Brasil 2026") == "Copa do Brasil"
+
     def test_never_returns_empty(self):
         assert image_sources.entity_web_query("2026") == "2026"
 
@@ -1372,7 +1380,7 @@ class TestEntityWebQuery:
         assert not image_sources.has_contradictory_number(
             query, "Torcida do Flamengo e Palmeiras no Maracanã"
         )
-        assert image_sources.filter_ddg_results(
+        kept = image_sources.filter_ddg_results(
             query,
             [
                 {
@@ -1385,6 +1393,7 @@ class TestEntityWebQuery:
                 },
             ],
         )
+        assert [c.url for c in kept] == ["https://ge.globo.com/b.jpg"]
 
 
 class TestContextSubjectFallback:

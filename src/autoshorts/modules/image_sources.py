@@ -426,7 +426,8 @@ _MONTH_WORDS = frozenset(
 
 _SCORE_RE = re.compile(r"^\d{1,2}\s*[-x\u00d7:]\s*\d{1,2}$", re.IGNORECASE)
 _YEAR_RE = re.compile(r"^(?:19|20)\d{2}(?:[/-](?:19|20)?\d{2})?$")
-_ORDINAL_RE = re.compile(r"^\d+[\u00aa\u00ba\u00b0]$")
+_DATE_CONNECTORS = frozenset({"de", "of"})
+_ORDINAL_RE = re.compile(r"^\d+(?:[\u00aa\u00ba\u00b0]|st|nd|rd|th)$", re.IGNORECASE)
 
 
 def entity_web_query(query: str) -> str:
@@ -454,11 +455,33 @@ def entity_web_query(query: str) -> str:
         elif _YEAR_RE.match(bare):
             drop[i] = True
         elif bare.isdigit() and len(bare) <= 2:
-            near_month = (i > 0 and is_month[i - 1]) or (
-                i + 1 < len(words) and is_month[i + 1]
+            near_month = (
+                (i > 0 and is_month[i - 1])
+                or (i + 1 < len(words) and is_month[i + 1])
+                # "21 de novembro", "novembro de 21"
+                or (
+                    i + 2 < len(words)
+                    and norm[i + 1] in _DATE_CONNECTORS
+                    and is_month[i + 2]
+                )
+                or (i > 1 and norm[i - 1] in _DATE_CONNECTORS and is_month[i - 2])
             )
-            if near_month or (i > 0 and _normalize(words[i - 1]) in {"dia", "day"}):
+            if near_month or (i > 0 and norm[i - 1] in {"dia", "day"}):
                 drop[i] = True
+            # Portuguese score "1 a 1"
+            if (
+                i + 2 < len(words)
+                and norm[i + 1] == "a"
+                and words[i + 2].strip(".,;:()").isdigit()
+                and len(words[i + 2].strip(".,;:()")) <= 2
+            ):
+                drop[i] = drop[i + 1] = drop[i + 2] = True
+    # Drop the connector left dangling next to a dropped date part.
+    for i in range(len(words)):
+        if norm[i] in _DATE_CONNECTORS and (
+            (i > 0 and drop[i - 1]) or (i + 1 < len(words) and drop[i + 1])
+        ):
+            drop[i] = True
     kept = [w for w, d in zip(words, drop, strict=True) if not d]
     result = " ".join(kept).strip()
     return result or (query or "")
