@@ -1505,3 +1505,77 @@ class TestContextSubjectFallback:
             text = next((tmp_path / "out").glob("*")).read_text(encoding="utf-8")
         assert "NOT verified to show the scene" in text
         assert "UNVERIFIED" in text
+
+
+class TestContextLadderAcrossScenes:
+    """Successive scene misses must reach distinct topic queries and distinct
+    images, not the same five results every time."""
+
+    SCENES = [
+        "Samuel Lino Flamengo Palmeiras gol",
+        "Jhon Arias Flamengo torcida Maracanã",
+        "Pedro Flamengo troféu Brasileirão",
+    ]
+
+    def test_later_scenes_get_distinct_queries_and_images(self, monkeypatch):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+        calls = []
+
+        def fake_search(query):
+            calls.append(query)
+            if not query.startswith("Flamengo"):
+                return []
+            if query == "Flamengo":
+                titles = ["Flamengo elenco", "Flamengo escudo"]
+            else:
+                titles = [f"Foto {query} festa"]
+            return [
+                {
+                    "image": f"https://ge.globo.com/{abs(hash((query, t)))}.jpg",
+                    "title": t,
+                }
+                for t in titles
+            ]
+
+        searcher = ImageSearcher(context_query="Flamengo")
+        used = []
+        with (
+            patch("autoshorts.modules.image_searcher.IMAGE_PROVIDERS", ["ddg"]),
+            patch.object(searcher, "search_images", side_effect=fake_search),
+        ):
+            for scene in self.SCENES:
+                out = searcher._candidates(scene)
+                assert out, scene
+                chosen = out[0]
+                assert chosen.url not in used
+                used.append(chosen.url)
+                searcher._used_context_urls.add(chosen.url)
+        ctx_queries = [c for c in calls if c.startswith("Flamengo ")]
+        assert len(set(ctx_queries)) == len(ctx_queries)
+        assert len(ctx_queries) >= 3
+        assert len(set(used)) == 3
+
+    def test_query_count_per_scene_is_bounded(self, monkeypatch):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+        calls = []
+        searcher = ImageSearcher(context_query="Flamengo")
+        with (
+            patch("autoshorts.modules.image_searcher.IMAGE_PROVIDERS", ["ddg"]),
+            patch.object(
+                searcher, "search_images", side_effect=lambda q: calls.append(q) or []
+            ),
+        ):
+            assert (
+                searcher._candidates(
+                    "Samuel Lino Flamengo Palmeiras gol atacante craque"
+                )
+                == []
+            )
+        context_calls = [c for c in calls if c.startswith("Flamengo")]
+        assert len(context_calls) <= mod.MAX_CONTEXT_QUERIES

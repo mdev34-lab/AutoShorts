@@ -63,6 +63,10 @@ BLOCKED_KEYWORDS: set[str] = {
 }
 
 
+# Searches per scene in the topic-subject tier (names + one scene word each).
+MAX_CONTEXT_QUERIES = 4
+
+
 # Bump when acceptance rules change so older cache entries are refetched.
 ACCEPTANCE_POLICY = "specific-requests-fall-back-v1"
 
@@ -585,25 +589,41 @@ class ImageSearcher:
         ctx = self.context_query
         if not ctx or ctx == query:
             return []
-        log(
-            f"  No scene-specific photo found; trying the topic subject '{ctx}' "
-            "(generic photo, not the specific scene)",
-            "INFO",
-        )
-        raw = [r for r in self.search_images(ctx) if not self._is_nsfw(r)]
-        found = image_sources.filter_ddg_results(ctx, raw)
-        kept = [
-            c
-            for c in found
-            if c.url not in self._used_context_urls
-            and not image_sources.has_contradictory_number(query, c.title)
+        ctx_tokens = {image_sources._normalize(t) for t in ctx.split()}
+        extras = [
+            word
+            for word in image_sources._eligible_pair_words(query)
+            if image_sources._normalize(word) not in ctx_tokens
         ]
-        for candidate in kept:
-            candidate.fit_evidence = (
-                f"context-query:'{ctx}' generic subject photo, not verified "
-                f"to show the scene '{query[:60]}'; via {candidate.fit_evidence}"
+        # Distinct, bounded queries grounded in the topic names plus one word
+        # of this scene ("Flamengo Samuel", "Flamengo Lino", ...), then the
+        # bare topic names. At most MAX_CONTEXT_QUERIES searches per scene.
+        queries = [f"{ctx} {word}" for word in extras[: MAX_CONTEXT_QUERIES - 1]]
+        queries.append(ctx)
+        for ctx_query in queries:
+            log(
+                "  No scene-specific photo found; trying the topic query "
+                f"'{ctx_query}' (generic photo, not the specific scene)",
+                "INFO",
             )
-        return kept
+            raw = [r for r in self.search_images(ctx_query) if not self._is_nsfw(r)]
+            found = image_sources.filter_ddg_results(ctx_query, raw)
+            kept = [
+                c
+                for c in found
+                if c.url not in self._used_context_urls
+                and not image_sources.has_contradictory_number(query, c.title)
+            ]
+            if not kept:
+                continue
+            for candidate in kept:
+                candidate.fit_evidence = (
+                    f"context-query:'{ctx_query}' generic subject photo, not "
+                    f"verified to show the scene '{query[:60]}'; via "
+                    f"{candidate.fit_evidence}"
+                )
+            return kept
+        return []
 
     def _commons_candidates(self, query: str) -> list[image_sources.SourceCandidate]:
         return image_sources.search_commons(
