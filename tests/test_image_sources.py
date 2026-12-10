@@ -1330,3 +1330,499 @@ class TestNoSeparatorGetImagesKnobOff:
 
         assert calls == [query]
         spy.assert_not_called()
+
+
+class TestEntityWebQuery:
+    """Production blocker (10 Dec): generated scene queries carried the score
+    and date, so every DDG candidate was wiped and the run aborted."""
+
+    def test_drops_score_date_and_year_keeps_entities(self):
+        assert (
+            image_sources.entity_web_query("Flamengo Palmeiras 1-1 21 novembro 2026")
+            == "Flamengo Palmeiras"
+        )
+
+    def test_keeps_query_without_numbers_unchanged(self):
+        assert (
+            image_sources.entity_web_query("Flamengo torcida Maracanã")
+            == "Flamengo torcida Maracanã"
+        )
+
+    def test_keeps_digit_bearing_entity_names(self):
+        f = image_sources.entity_web_query
+        assert f("Schalke 04 torcida 2026") == "Schalke 04 torcida"
+        assert f("Mainz 05 estadio novembro") == "Mainz 05 estadio"
+        assert f("Fórmula 1 Interlagos 3x0 34ª rodada") == "Fórmula 1 Interlagos rodada"
+        assert (
+            f("Vasco 1898 São Januário 21 novembro 2025/26")
+            == "Vasco 1898 São Januário"
+        )
+
+    def test_portuguese_and_english_date_forms(self):
+        f = image_sources.entity_web_query
+        assert f("Flamengo Palmeiras 21 de novembro de 2026") == "Flamengo Palmeiras"
+        assert f("Flamengo Palmeiras 1 a 1 hoje") == "Flamengo Palmeiras hoje"
+        assert f("Flamengo Palmeiras November 21st 2026") == "Flamengo Palmeiras"
+        assert f("Atlético de Madrid 2026") == "Atlético de Madrid"
+        assert f("Copa do Brasil 2026") == "Copa do Brasil"
+
+    def test_never_returns_empty(self):
+        assert image_sources.entity_web_query("2026") == "2026"
+
+    def test_numberless_query_still_rejects_dated_titles(self):
+        query = image_sources.entity_web_query(
+            "Flamengo Palmeiras 1-1 21 novembro 2026"
+        )
+        assert image_sources.has_contradictory_number(
+            query, "Flamengo x Palmeiras 2019"
+        )
+        assert image_sources.has_contradictory_number(query, "Flamengo 3x0 Palmeiras")
+        assert not image_sources.has_contradictory_number(
+            query, "Torcida do Flamengo e Palmeiras no Maracanã"
+        )
+        kept = image_sources.filter_ddg_results(
+            query,
+            [
+                {
+                    "image": "https://ge.globo.com/a.jpg",
+                    "title": "Flamengo x Palmeiras 2019",
+                },
+                {
+                    "image": "https://ge.globo.com/b.jpg",
+                    "title": "Flamengo Palmeiras jogo no Maracanã",
+                },
+            ],
+        )
+        survivors = [
+            c.url
+            for c in kept
+            if not image_sources.has_contradictory_number(query, c.title)
+        ]
+        assert survivors == ["https://ge.globo.com/b.jpg"]
+
+
+class TestContextSubjectFallback:
+    """Production blocker (10 Dec): "Samuel Lino Flamengo Palmeiras gol" found
+    nothing and aborted the run. The last tier searches the video subject, is
+    labeled as a generic photo and never serves the same image twice."""
+
+    SCENE = "Samuel Lino Flamengo Palmeiras gol"
+
+    def _searcher(self, monkeypatch, opt_in, fake_search, context="Flamengo"):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", opt_in)
+        searcher = ImageSearcher(context_query=context)
+        return (
+            searcher,
+            patch("autoshorts.modules.image_searcher.IMAGE_PROVIDERS", ["ddg"]),
+            patch.object(searcher, "search_images", side_effect=fake_search),
+        )
+
+    @staticmethod
+    def _fake(calls, ctx_results):
+        def fake_search(query):
+            calls.append(query)
+            return ctx_results if query == "Flamengo" else []
+
+        return fake_search
+
+    def test_context_query_from_subject_keeps_names_only(self):
+        f = image_sources.context_query_from_subject
+        assert f("Flamengo campeão brasileiro 2026") == "Flamengo"
+        assert f("Santos x Botafogo rebaixado 4x0") == "Santos Botafogo"
+        assert f("o título de 2026") == ""
+        assert f(None) == ""
+
+    def test_context_tier_returns_labeled_generic_photo(self, monkeypatch):
+        calls = []
+        results = [
+            {
+                "image": "https://ge.globo.com/a.jpg",
+                "title": "Torcida do Flamengo no Maracanã",
+            }
+        ]
+        searcher, providers, search = self._searcher(
+            monkeypatch, True, self._fake(calls, results)
+        )
+        with providers, search:
+            out = next(searcher._context_candidate_batches(self.SCENE), [])
+        assert calls[-1] == "Flamengo"
+        assert [c.url for c in out] == ["https://ge.globo.com/a.jpg"]
+        assert out[0].fit_evidence.startswith("context-query:'Flamengo'")
+        assert "not verified" in out[0].fit_evidence
+
+    def test_context_tier_needs_the_opt_in(self, monkeypatch):
+        calls = []
+        results = [
+            {"image": "https://ge.globo.com/a.jpg", "title": "Torcida do Flamengo"}
+        ]
+        searcher, providers, search = self._searcher(
+            monkeypatch, False, self._fake(calls, results)
+        )
+        with providers, search:
+            assert next(searcher._context_candidate_batches(self.SCENE), []) == []
+        assert "Flamengo" not in calls
+
+    def test_context_tier_keeps_the_number_gate(self, monkeypatch):
+        calls = []
+        results = [
+            {
+                "image": "https://ge.globo.com/a.jpg",
+                "title": "Flamengo campeão em 2019",
+            },
+            {"image": "https://ge.globo.com/b.jpg", "title": "Flamengo vence por 3x0"},
+        ]
+        searcher, providers, search = self._searcher(
+            monkeypatch, True, self._fake(calls, results)
+        )
+        with providers, search:
+            assert next(searcher._context_candidate_batches(self.SCENE), []) == []
+
+    def test_context_tier_never_reuses_an_accepted_image(self, monkeypatch):
+        calls = []
+        results = [
+            {"image": "https://ge.globo.com/a.jpg", "title": "Torcida do Flamengo"}
+        ]
+        searcher, providers, search = self._searcher(
+            monkeypatch, True, self._fake(calls, results)
+        )
+        searcher._used_context_urls.add("https://ge.globo.com/a.jpg")
+        with providers, search:
+            assert next(searcher._context_candidate_batches(self.SCENE), []) == []
+
+    def test_no_context_means_no_extra_search(self, monkeypatch):
+        calls = []
+        searcher, providers, search = self._searcher(
+            monkeypatch, True, self._fake(calls, []), context=""
+        )
+        with providers, search:
+            assert next(searcher._context_candidate_batches(self.SCENE), []) == []
+        assert "Flamengo" not in calls
+
+    def test_credits_say_the_photo_is_not_the_event(self, tmp_path):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        img = tmp_path / "x.jpg"
+        img.write_bytes(b"x")
+        cand = image_sources.SourceCandidate(
+            url="https://ge.globo.com/a.jpg",
+            provider="ddg",
+            fit_evidence="context-query:'Flamengo' generic subject photo",
+            title="Torcida do Flamengo",
+        )
+        ImageSearcher._write_provenance_sidecar(img, cand, "Samuel Lino gol")
+        with patch.object(mod, "OUTPUT_DIR", tmp_path / "out"):
+            ImageSearcher._write_credits_file([str(img)])
+            text = next((tmp_path / "out").glob("*")).read_text(encoding="utf-8")
+        assert "NOT verified to show the scene" in text
+        assert "UNVERIFIED" in text
+
+
+class TestContextLadderAcrossScenes:
+    """Successive scene misses must reach distinct topic queries and distinct
+    images, not the same five results every time."""
+
+    SCENES = [
+        "Samuel Lino Flamengo Palmeiras gol",
+        "Jhon Arias Flamengo torcida Maracanã",
+        "Pedro Flamengo troféu Brasileirão",
+    ]
+
+    def test_later_scenes_get_distinct_queries_and_images(self, monkeypatch):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+        calls = []
+
+        def fake_search(query):
+            calls.append(query)
+            if not query.startswith("Flamengo"):
+                return []
+            if query == "Flamengo":
+                titles = ["Flamengo elenco", "Flamengo escudo"]
+            else:
+                titles = [f"Foto {query} festa"]
+            return [
+                {
+                    "image": f"https://ge.globo.com/{abs(hash((query, t)))}.jpg",
+                    "title": t,
+                }
+                for t in titles
+            ]
+
+        searcher = ImageSearcher(context_query="Flamengo")
+        used = []
+        with (
+            patch("autoshorts.modules.image_searcher.IMAGE_PROVIDERS", ["ddg"]),
+            patch.object(searcher, "search_images", side_effect=fake_search),
+        ):
+            for scene in self.SCENES:
+                out = next(searcher._context_candidate_batches(scene), [])
+                assert out, scene
+                chosen = out[0]
+                assert chosen.url not in used
+                used.append(chosen.url)
+                searcher._used_context_urls.add(chosen.url)
+        ctx_queries = [c for c in calls if c.startswith("Flamengo ")]
+        assert len(set(ctx_queries)) == len(ctx_queries)
+        assert len(ctx_queries) >= 3
+        assert len(set(used)) == 3
+
+    def test_query_count_per_scene_is_bounded(self, monkeypatch):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+        calls = []
+        searcher = ImageSearcher(context_query="Flamengo")
+        with (
+            patch("autoshorts.modules.image_searcher.IMAGE_PROVIDERS", ["ddg"]),
+            patch.object(
+                searcher, "search_images", side_effect=lambda q: calls.append(q) or []
+            ),
+        ):
+            assert (
+                list(
+                    searcher._context_candidate_batches(
+                        "Samuel Lino Flamengo Palmeiras gol atacante craque"
+                    )
+                )
+                == []
+            )
+        context_calls = [c for c in calls if c.startswith("Flamengo")]
+        assert len(context_calls) <= mod.MAX_CONTEXT_QUERIES
+
+
+class TestTierFallthroughOnFailedDownloads:
+    """Measured live (10 Dec): the exact tier returned one candidate whose
+    download failed, and the run aborted without trying the topic tier."""
+
+    def test_failed_exact_candidate_falls_through_to_topic_tier(
+        self, monkeypatch, tmp_path
+    ):
+        from autoshorts.modules import image_searcher as mod
+        from autoshorts.modules.image_searcher import ImageSearcher
+
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+        monkeypatch.setattr(mod, "IMAGE_AI_FALLBACK", False)
+        monkeypatch.setattr(mod, "IMAGE_CACHE_DIR", tmp_path)
+        monkeypatch.setattr(mod, "OUTPUT_DIR", tmp_path / "out")
+        monkeypatch.setattr(mod, "IMAGE_PROVIDERS", ["ddg"])
+        searches = []
+
+        def fake_search(query):
+            searches.append(query)
+            if query == "Flamengo league winners":
+                return [
+                    {
+                        "image": "https://x.example/bad",
+                        "title": "Flamengo league winners",
+                    }
+                ]
+            if query.startswith("Flamengo"):
+                return [
+                    {
+                        "image": "https://x.example/good.jpg",
+                        "title": "Torcida do Flamengo",
+                    }
+                ]
+            return []
+
+        def fake_download(self, url, path):
+            if url.endswith("bad"):
+                return False
+            from PIL import Image
+
+            Image.new("RGB", (400, 400), "white").save(path, "JPEG")
+            return True
+
+        monkeypatch.setattr(ImageSearcher, "download_image", fake_download)
+        monkeypatch.setattr(ImageSearcher, "_content_rejection", lambda *a, **k: None)
+        searcher = ImageSearcher(context_query="Flamengo")
+        searcher.search_images = fake_search
+        out = searcher.get_images(["Flamengo league winners"])
+        assert len(out) == 1
+        assert any(q.startswith("Flamengo ") or q == "Flamengo" for q in searches[1:])
+        # the topic tier ran once, not twice
+        assert len(searches) == len(set(searches))
+
+    @pytest.mark.parametrize("rejection", ["fit_or_used", "download", "pixels"])
+    def test_context_variants_continue_until_a_fresh_photo_is_admitted(
+        self, monkeypatch, tmp_path, rejection
+    ):
+        from autoshorts.modules import image_searcher as mod
+
+        scene = "Flamengo Maracanã cerimônia título torcida"
+        previous = "Flamengo Maracanã comemoração popular"
+        used_url = "https://x.example/used.jpg"
+        next_url = "https://x.example/next.jpg"
+        failed_url = "https://x.example/rejected.jpg"
+        downloads = []
+        pixel_checks = []
+        searches = []
+        monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+        monkeypatch.setattr(mod, "IMAGE_AI_FALLBACK", False)
+        monkeypatch.setattr(mod, "IMAGE_CACHE_DIR", tmp_path)
+        monkeypatch.setattr(mod, "OUTPUT_DIR", tmp_path / "out")
+        monkeypatch.setattr(mod, "IMAGE_PROVIDERS", ["ddg"])
+        searcher = mod.ImageSearcher(context_query="Flamengo")
+
+        def search(query):
+            searches.append(query)
+            if query == "Flamengo comemoração":
+                return [{"image": used_url, "title": "Flamengo comemoração"}]
+            if query == "Flamengo cerimônia":
+                results = [
+                    {"image": used_url, "title": "Flamengo cerimônia"},
+                    {
+                        "image": "https://x.example/off-topic.jpg",
+                        "title": "Palmeiras cerimônia",
+                    },
+                    {
+                        "image": "https://x.example/dated.jpg",
+                        "title": "Flamengo cerimônia 2019",
+                    },
+                ]
+                if rejection != "fit_or_used":
+                    results.append({"image": failed_url, "title": "Flamengo cerimônia"})
+                return results
+            if query == "Flamengo título":
+                return [{"image": next_url, "title": "Flamengo título"}]
+            return []
+
+        def download(url, path):
+            downloads.append(url)
+            if url == failed_url and rejection == "download":
+                return False
+            Image.new("RGB", (400, 400), "red" if url == failed_url else "white").save(
+                path
+            )
+            return True
+
+        def check(path, prompt):
+            pixel_checks.append(prompt)
+            with Image.open(path) as image:
+                return (
+                    "fixture: data graphic" if image.getpixel((0, 0))[1] < 128 else None
+                )
+
+        monkeypatch.setattr(searcher, "search_images", search)
+        monkeypatch.setattr(searcher, "download_image", download)
+        monkeypatch.setattr(searcher, "_content_rejection", check)
+        paths = searcher.get_images([previous, scene])
+        assert searches == [
+            previous,
+            "Flamengo comemoração",
+            scene,
+            "Flamengo cerimônia",
+            "Flamengo título",
+        ]
+        assert downloads == [
+            used_url,
+            *([failed_url] if rejection != "fit_or_used" else []),
+            next_url,
+        ]
+        assert pixel_checks == [
+            previous,
+            *([scene] if rejection == "pixels" else []),
+            scene,
+        ]
+        assert len(set(paths)) == 2
+        sidecar = searcher._sidecar_path(Path(paths[-1]))
+        record = json.loads(sidecar.read_text())
+        assert record["image_url"] == next_url
+        assert record["fit"].startswith("context-query:'Flamengo título'")
+
+
+@pytest.mark.parametrize(
+    "scene, subject, title, url, rejected",
+    [
+        (
+            "Flamengo Palmeiras Arias Samuel Lino futebol",
+            "Flamengo campeão brasileiro",
+            "Flamengo x Palmeiras - YouTube",
+            "https://i.ytimg.com/vi/example/maxresdefault.jpg",
+            True,
+        ),
+        (
+            "Flamengo troféu Campeonato Brasileiro torcida",
+            "Flamengo",
+            "Flamengo recebe troféu no Mundial de Clubes",
+            "https://news.example/trophy.jpg",
+            True,
+        ),
+        (
+            "Flamengo torcida",
+            "Flamengo campeão no Brasileirão",
+            "Flamengo na Copa Rei",
+            "https://news.example/trophy.jpg",
+            True,
+        ),
+        (
+            "Flamengo Copa do Brasil",
+            "Flamengo no Brasileirão",
+            "Flamengo na Copa Rei",
+            "https://news.example/crest.jpg",
+            False,
+        ),
+        (
+            "Flamengo Brasileirão",
+            "",
+            "Escudo do Flamengo no Campeonato Brasileiro",
+            "https://news.example/crest.jpg",
+            False,
+        ),
+        (
+            "Flamengo Brasileirão",
+            "",
+            "Flamengo levantando uma copa",
+            "https://news.example/trophy.jpg",
+            False,
+        ),
+        (
+            "Flamengo torcida",
+            "Flamengo",
+            "Flamengo no Mundial de Clubes",
+            "https://news.example/game.jpg",
+            False,
+        ),
+        (
+            "Flamengo Brasileirão e Copa do Brasil",
+            "",
+            "Flamengo no Mundial de Clubes",
+            "https://news.example/game.jpg",
+            False,
+        ),
+        (
+            "Flamengo Brasileirão",
+            "",
+            "Flamengo no Brasileirão e no Mundial de Clubes",
+            "https://news.example/game.jpg",
+            False,
+        ),
+    ],
+)
+def test_context_asset_rejection_requires_thumbnail_or_clear_competition_conflict(
+    scene, subject, title, url, rejected
+):
+    assert (
+        bool(image_sources.context_asset_rejection(scene, subject, title, url))
+        is rejected
+    )
+
+
+def test_video_thumbnail_rule_only_applies_to_contextual_ddg(monkeypatch):
+    from autoshorts.modules import image_searcher as mod
+
+    monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+    monkeypatch.setattr(mod, "IMAGE_PROVIDERS", ["ddg"])
+    searcher = mod.ImageSearcher(context_query="Flamengo")
+    url = "https://i.ytimg.com/vi/example/maxresdefault.jpg"
+    hit = {"image": url, "title": "Flamengo Palmeiras torcida no estádio"}
+    monkeypatch.setattr(searcher, "search_images", lambda query: [hit])
+    assert [c.url for c in searcher._candidates("Flamengo Palmeiras")] == [url]
+    assert list(searcher._context_candidate_batches("Flamengo Palmeiras")) == []

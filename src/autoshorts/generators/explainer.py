@@ -51,6 +51,7 @@ from ..modules import (
     log,
     setup_directories,
 )
+from ..modules.image_sources import context_query_from_subject, entity_web_query
 
 
 class ExplainerGenerator:
@@ -198,8 +199,11 @@ class ExplainerGenerator:
             )
 
         if self.image_source == "web":
-            queries = [p["web_query"] for p in paired]
-            searcher = ImageSearcher()
+            queries = [entity_web_query(p["web_query"]) for p in paired]
+            searcher = ImageSearcher(
+                context_query=context_query_from_subject(subject),
+                context_subject=subject,
+            )
             return searcher.get_images(queries)
 
         ai_prompts = [p["ai_prompt"] for p in paired]

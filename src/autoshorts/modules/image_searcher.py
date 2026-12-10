@@ -2,6 +2,8 @@ import hashlib
 import json
 import random
 import re
+from collections.abc import Iterator
+from itertools import chain
 from pathlib import Path
 from urllib.parse import quote
 
@@ -63,6 +65,10 @@ BLOCKED_KEYWORDS: set[str] = {
 }
 
 
+# Searches per scene in the topic-subject tier (names + one scene word each).
+MAX_CONTEXT_QUERIES = 4
+
+
 # Bump when acceptance rules change so older cache entries are refetched.
 ACCEPTANCE_POLICY = "specific-requests-fall-back-v1"
 
@@ -76,7 +82,12 @@ class ImageSearcher:
         min_width: int = IMAGE_MIN_WIDTH,
         min_height: int = IMAGE_MIN_HEIGHT,
         max_per_query: int = IMAGE_SEARCH_PER_QUERY,
+        context_query: str | None = None,
+        context_subject: str | None = None,
     ):
+        self.context_query = (context_query or "").strip()
+        self.context_subject = context_subject or ""
+        self._used_context_urls: set[str] = set()
         self.target_width = target_width
         self.target_height = target_height
         self.safesearch = safesearch
@@ -204,6 +215,16 @@ class ImageSearcher:
         return image_path.with_suffix(".credits.json")
 
     @classmethod
+    def _is_context_photo(cls, image_path: Path) -> bool:
+        """True when the sidecar says the photo came from the topic-subject
+        tier (readable even when the record is otherwise incomplete)."""
+        try:
+            data = json.loads(cls._sidecar_path(image_path).read_text("utf-8"))
+            return str(data.get("fit", "")).startswith("context-query:")
+        except Exception:
+            return False
+
+    @classmethod
     def _read_sidecar(cls, image_path: Path) -> dict | None:
         """Parsed provenance record, or None unless it is complete and valid.
 
@@ -301,59 +322,70 @@ class ImageSearcher:
                     )
                     candidates = []
             downloaded = False
-            for candidate in candidates:
-                url = candidate.url
-                if not url:
-                    continue
-                # Without the opt-in a web image needs verified reuse rights AND
-                # a passing pictured-subject check on the downloaded pixels.
-                if not candidate.license and not ALLOW_UNVERIFIED_IMAGES:
-                    log(
-                        f"  Skipping {candidate.provider} image without verified "
-                        "reuse rights (set ALLOW_UNVERIFIED_IMAGES=1 to opt in)",
-                        "WARNING",
-                    )
-                    continue
-                temp_path = (
-                    IMAGE_CACHE_DIR
-                    / f"dl_{cache_key}_{hashlib.md5(url.encode()).hexdigest()[:8]}.jpg"
-                )
-                if self.download_image(url, temp_path):
-                    try:
-                        with Image.open(temp_path) as check:
-                            actual_w, actual_h = check.size
-                        if actual_w < 100 or actual_h < 100:
-                            log(
-                                f"  Downloaded image too small ({actual_w}×{actual_h}), skipping",
-                                "WARNING",
-                            )
-                            temp_path.unlink(missing_ok=True)
-                            continue
-                        reason = self._content_rejection(temp_path, prompt)
-                        if reason:
-                            log(
-                                f"  Rejected by pixel content check: {reason}",
-                                "WARNING",
-                            )
-                            temp_path.unlink(missing_ok=True)
-                            continue
-                        self.resize_to_fill(temp_path, cached_path)
-                        temp_path.unlink(missing_ok=True)
-                        img_paths.append(str(cached_path))
-                        self._write_provenance_sidecar(cached_path, candidate, prompt)
+            # Ask for the next contextual batch only when no image has passed
+            # the download and pixel checks in the current batch.
+            for pending in chain(
+                (candidates,), self._context_candidate_batches(prompt)
+            ):
+                for candidate in pending:
+                    url = candidate.url
+                    if not url:
+                        continue
+                    # Without the opt-in a web image needs verified reuse rights AND
+                    # a passing pictured-subject check on the downloaded pixels.
+                    if not candidate.license and not ALLOW_UNVERIFIED_IMAGES:
                         log(
-                            f"  Downloaded & processed: {cached_path.name} "
-                            f"({candidate.provider}, license: "
-                            f"{candidate.license or 'unverified'}, "
-                            f"fit: {candidate.fit_evidence})",
-                            "INFO",
+                            f"  Skipping {candidate.provider} image without verified "
+                            "reuse rights (set ALLOW_UNVERIFIED_IMAGES=1 to opt in)",
+                            "WARNING",
                         )
-                        downloaded = True
-                        break
-                    except Exception as e:
-                        log(f"  Resize failed: {e}", "WARNING")
-                        temp_path.unlink(missing_ok=True)
+                        continue
+                    temp_path = (
+                        IMAGE_CACHE_DIR
+                        / f"dl_{cache_key}_{hashlib.md5(url.encode()).hexdigest()[:8]}.jpg"
+                    )
+                    if self.download_image(url, temp_path):
+                        try:
+                            with Image.open(temp_path) as check:
+                                actual_w, actual_h = check.size
+                            if actual_w < 100 or actual_h < 100:
+                                log(
+                                    f"  Downloaded image too small ({actual_w}×{actual_h}), skipping",
+                                    "WARNING",
+                                )
+                                temp_path.unlink(missing_ok=True)
+                                continue
+                            reason = self._content_rejection(temp_path, prompt)
+                            if reason:
+                                log(
+                                    f"  Rejected by pixel content check: {reason}",
+                                    "WARNING",
+                                )
+                                temp_path.unlink(missing_ok=True)
+                                continue
+                            self.resize_to_fill(temp_path, cached_path)
+                            temp_path.unlink(missing_ok=True)
+                            img_paths.append(str(cached_path))
+                            if candidate.fit_evidence.startswith("context-query:"):
+                                self._used_context_urls.add(candidate.url)
+                            self._write_provenance_sidecar(
+                                cached_path, candidate, prompt
+                            )
+                            log(
+                                f"  Downloaded & processed: {cached_path.name} "
+                                f"({candidate.provider}, license: "
+                                f"{candidate.license or 'unverified'}, "
+                                f"fit: {candidate.fit_evidence})",
+                                "INFO",
+                            )
+                            downloaded = True
+                            break
+                        except Exception as e:
+                            log(f"  Resize failed: {e}", "WARNING")
+                            temp_path.unlink(missing_ok=True)
 
+                if downloaded:
+                    break
             if not downloaded:
                 if not IMAGE_AI_FALLBACK:
                     log(
@@ -437,9 +469,16 @@ class ImageSearcher:
                 name = Path(p).name
                 if record is None:
                     needs_review += 1
+                    note = (
+                        "\nScope: generic photo of the video's subject; NOT "
+                        "verified to show the scene or event it illustrates. "
+                        "Do not caption it as that event."
+                        if cls._is_context_photo(Path(p))
+                        else ""
+                    )
                     blocks.append(
                         f"{name}\nUNVERIFIED: no valid provenance record; "
-                        "review before publishing"
+                        f"review before publishing{note}"
                     )
                     continue
                 if record["kind"] == "ai":
@@ -465,6 +504,12 @@ class ImageSearcher:
                 ]
                 if record.get("license_url"):
                     lines.append(f"License URL: {record['license_url']}")
+                if str(record.get("fit", "")).startswith("context-query:"):
+                    lines.append(
+                        "Scope: generic photo of the video's subject; NOT "
+                        "verified to show the scene or event it illustrates. "
+                        "Do not caption it as that event."
+                    )
                 lines.append(f"Changes: {record['modification']}")
                 blocks.append("\n".join(lines))
             status = (
@@ -509,6 +554,11 @@ class ImageSearcher:
         matched = image_sources.filter_ddg_results(query, raw)
         if matched or not ALLOW_UNVERIFIED_IMAGES:
             return matched
+        return self._short_retry_candidates(query)
+
+    def _short_retry_candidates(
+        self, query: str
+    ) -> list[image_sources.SourceCandidate]:
         short = image_sources.retry_subject_query(query)
         if not short or short == query:
             return []
@@ -538,6 +588,60 @@ class ImageSearcher:
                 f"short-query:'{short}' via {candidate.fit_evidence}"
             )
         return kept
+
+    def _context_candidate_batches(
+        self, query: str
+    ) -> Iterator[list[image_sources.SourceCandidate]]:
+        """Yield one batch at a time, for a bounded list of topic variants.
+
+        Identical opt-in, fit, number and reused-URL gates apply to each
+        variant. These photos illustrate the subject, not the specific scene.
+        """
+        ctx = getattr(self, "context_query", "")
+        if not ALLOW_UNVERIFIED_IMAGES or not ctx or ctx == query:
+            return
+        ctx_tokens = {image_sources._normalize(t) for t in ctx.split()}
+        extras = [
+            word
+            for word in image_sources._eligible_pair_words(query)
+            if image_sources._normalize(word) not in ctx_tokens
+        ]
+        # Distinct, bounded queries grounded in the topic names plus one word
+        # of this scene ("Flamengo Samuel", "Flamengo Lino", ...), then the
+        # bare topic names. At most MAX_CONTEXT_QUERIES searches per scene.
+        queries = [f"{ctx} {word}" for word in extras[: MAX_CONTEXT_QUERIES - 1]]
+        queries.append(ctx)
+        for ctx_query in queries:
+            log(
+                "  No scene-specific photo found; trying the topic query "
+                f"'{ctx_query}' (generic photo, not the specific scene)",
+                "INFO",
+            )
+            raw = [r for r in self.search_images(ctx_query) if not self._is_nsfw(r)]
+            found = image_sources.filter_ddg_results(ctx_query, raw)
+            kept = []
+            for candidate in found:
+                if (
+                    candidate.url in self._used_context_urls
+                    or image_sources.has_contradictory_number(query, candidate.title)
+                ):
+                    continue
+                reason = image_sources.context_asset_rejection(
+                    query, self.context_subject, candidate.title, candidate.url
+                )
+                if reason:
+                    log(f"  Rejected topic candidate: {reason}", "INFO")
+                    continue
+                kept.append(candidate)
+            if not kept:
+                continue
+            for candidate in kept:
+                candidate.fit_evidence = (
+                    f"context-query:'{ctx_query}' generic subject photo, not "
+                    f"verified to show the scene '{query[:60]}'; via "
+                    f"{candidate.fit_evidence}"
+                )
+            yield kept
 
     def _commons_candidates(self, query: str) -> list[image_sources.SourceCandidate]:
         return image_sources.search_commons(

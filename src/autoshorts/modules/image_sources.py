@@ -416,6 +416,89 @@ def retry_subject_query(query: str, max_tokens: int = 3) -> str:
     return " ".join(result[:max_tokens])
 
 
+_MONTH_WORDS = frozenset(
+    """janeiro fevereiro marco abril maio junho julho agosto setembro outubro
+    novembro dezembro january february march april may june july august
+    september october november december enero febrero mayo junio julio
+    septiembre octubre noviembre diciembre""".split()
+)
+
+
+_SCORE_RE = re.compile(r"^\d{1,2}\s*[-x\u00d7:]\s*\d{1,2}$", re.IGNORECASE)
+_YEAR_RE = re.compile(r"^(?:19|20)\d{2}(?:[/-](?:19|20)?\d{2})?$")
+_DATE_CONNECTORS = frozenset({"de", "of"})
+_ORDINAL_RE = re.compile(r"^\d+(?:[\u00aa\u00ba\u00b0]|st|nd|rd|th)$", re.IGNORECASE)
+
+
+def entity_web_query(query: str) -> str:
+    """Entity-only form of a generated web query: no scores, dates or years.
+
+    The generated scene query ("Flamengo Palmeiras 1-1 21 novembro 2026")
+    asks for a photo whose title repeats the score and date, which real photo
+    titles almost never do, so every candidate is wiped and a run with the AI
+    fallback off aborts. Only date-like tokens are dropped: scores ("1-1",
+    "3x0"), years and seasons ("2026", "2025/26"), ordinals ("34a"), month
+    words and the day number right before or after a month. Other digit
+    tokens are names and stay ("Schalke 04", "Mainz 05", "Formula 1"). The number gates are NOT
+    relaxed: a query without those numbers still rejects any candidate title
+    that states a year, score or edition (fit_evidence and
+    has_contradictory_number). Returns the original query when nothing would
+    be left."""
+    words = (query or "").split()
+    norm = [_normalize(w.strip(".,;:()")) for w in words]
+    is_month = [n in _MONTH_WORDS for n in norm]
+    drop = [False] * len(words)
+    for i, word in enumerate(words):
+        bare = word.strip(".,;:()")
+        if is_month[i] or _SCORE_RE.match(bare) or _ORDINAL_RE.match(bare):
+            drop[i] = True
+        elif _YEAR_RE.match(bare):
+            drop[i] = True
+        elif bare.isdigit() and len(bare) <= 2:
+            near_month = (
+                (i > 0 and is_month[i - 1])
+                or (i + 1 < len(words) and is_month[i + 1])
+                # "21 de novembro", "novembro de 21"
+                or (
+                    i + 2 < len(words)
+                    and norm[i + 1] in _DATE_CONNECTORS
+                    and is_month[i + 2]
+                )
+                or (i > 1 and norm[i - 1] in _DATE_CONNECTORS and is_month[i - 2])
+            )
+            if near_month or (i > 0 and norm[i - 1] in {"dia", "day"}):
+                drop[i] = True
+            # Portuguese score "1 a 1"
+            if (
+                i + 2 < len(words)
+                and norm[i + 1] == "a"
+                and words[i + 2].strip(".,;:()").isdigit()
+                and len(words[i + 2].strip(".,;:()")) <= 2
+            ):
+                drop[i] = drop[i + 1] = drop[i + 2] = True
+    # Drop the connector left dangling next to a dropped date part.
+    for i in range(len(words)):
+        if norm[i] in _DATE_CONNECTORS and (
+            (i > 0 and drop[i - 1]) or (i + 1 < len(words) and drop[i + 1])
+        ):
+            drop[i] = True
+    kept = [w for w, d in zip(words, drop, strict=True) if not d]
+    result = " ".join(kept).strip()
+    return result or (query or "")
+
+
+def context_query_from_subject(subject: str | None, max_names: int = 2) -> str:
+    """Name-only context query from the video subject: the leading capitalized
+    words with dates and scores removed ("Flamengo campeao brasileiro 2026"
+    gives "Flamengo"). Empty when the subject names nothing."""
+    names = [
+        word.strip(".,;:()")
+        for word in entity_web_query(subject or "").split()
+        if word[:1].isupper() and not any(ch.isdigit() for ch in word)
+    ]
+    return " ".join(names[:max_names])
+
+
 def has_contradictory_number(full_query: str, title: str) -> bool:
     """True when the title states a number the full prompt does not contain.
 
@@ -465,6 +548,42 @@ def fit_evidence(query: str, title: str, context: str = "") -> str | None:
         if token not in _entity_tokens(title):
             return None
     return ",".join(sorted(query_tokens))
+
+
+_NAMED_COMPETITIONS = {
+    "brasileirao": re.compile(r"\b(?:brasileirao|campeonato brasileiro)\b"),
+    "copa-do-brasil": re.compile(r"\b(?:copa do brasil|copa rei)\b"),
+    "club-world-cup": re.compile(r"\b(?:mundial de clubes|club world cup)\b"),
+}
+
+
+def _named_competitions(text: str) -> set[str]:
+    normalized = _normalize(text)
+    return {
+        name
+        for name, pattern in _NAMED_COMPETITIONS.items()
+        if pattern.search(normalized)
+    }
+
+
+def context_asset_rejection(
+    scene: str, subject: str, title: str, url: str
+) -> str | None:
+    """Exclude video thumbnails and positive competition conflicts in this tier."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return "invalid candidate URL"
+    if host in {"i.ytimg.com", "img.youtube.com"} and parts.path.startswith(
+        ("/vi/", "/vi_webp/")
+    ):
+        return "video thumbnail is not an editorial photo"
+    expected = _named_competitions(scene) or _named_competitions(subject)
+    stated = _named_competitions(title)
+    if len(expected) == 1 and stated and expected.isdisjoint(stated):
+        return "candidate title names a different competition"
+    return None
 
 
 def is_agency_host(url: str) -> bool:
