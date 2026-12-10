@@ -820,3 +820,16 @@ def test_successful_replacement_publishes_matching_pair_and_cleans_staging(
     assert _SECOND_URL in published_credits
     assert _FIRST_URL not in published_credits
     searcher._fallback_to_ai.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", ["off", "", 0, 1, "false"])
+def test_ai_fallback_setter_rejects_non_bool(bad):
+    searcher = ImageSearcher()
+    with pytest.raises(TypeError):
+        searcher.ai_fallback = bad
+    with pytest.raises(TypeError):
+        ImageSearcher(ai_fallback=bad)
+    searcher.ai_fallback = False
+    assert searcher.ai_fallback is False
+    searcher.ai_fallback = None
+    assert searcher.ai_fallback == mod.IMAGE_AI_FALLBACK

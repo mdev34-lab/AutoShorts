@@ -130,6 +130,8 @@ class ImageSearcher:
 
     @ai_fallback.setter
     def ai_fallback(self, value):
+        if value is not None and not isinstance(value, bool):
+            raise TypeError("ai_fallback must be bool or None")
         self._ai_fallback = value
 
     @property
