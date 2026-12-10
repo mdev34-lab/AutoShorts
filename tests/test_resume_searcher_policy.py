@@ -176,6 +176,25 @@ def test_constructor_validation():
         ImageSearcher(ai_fallback=1)
 
 
+@pytest.mark.parametrize("invalid", ["ddg", ("ddg", 1), {"ddg": True}, 1])
+def test_providers_setter_rejects_invalid_values_without_mutation(invalid):
+    searcher = ImageSearcher(providers=("ddg",))
+    with pytest.raises(TypeError):
+        searcher.providers = invalid
+    assert searcher.providers == ("ddg",)
+
+
+def test_providers_setter_copies_list_and_supports_reset(monkeypatch):
+    monkeypatch.setattr(mod, "IMAGE_PROVIDERS", ["commons"])
+    searcher = ImageSearcher()
+    providers = ["ddg"]
+    searcher.providers = providers
+    providers.append("commons")
+    assert searcher.providers == ("ddg",)
+    searcher.providers = None
+    assert searcher.providers == ("commons",)
+
+
 # --------------------------------------------------------------------------
 # W4: the FINAL transformed bytes are gated, and a rejected cache entry is a
 # miss (never a deletion). OCR unavailability fails closed before any refetch.

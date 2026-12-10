@@ -91,12 +91,7 @@ class ImageSearcher:
             raise TypeError("search must be callable or None")
         if download is not None and not callable(download):
             raise TypeError("download must be callable or None")
-        if providers is not None:
-            if isinstance(providers, str) or not isinstance(providers, (tuple, list)):
-                raise TypeError("providers must be a tuple of str")
-            if any(not isinstance(p, str) for p in providers):
-                raise TypeError("providers must contain only str")
-            providers = tuple(providers)
+        providers = self._normalized_providers(providers)
         if ai_fallback is not None and not isinstance(ai_fallback, bool):
             raise TypeError("ai_fallback must be bool or None")
 
@@ -112,6 +107,16 @@ class ImageSearcher:
         self._ai_fallback = ai_fallback
         IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def _normalized_providers(value) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        if not isinstance(value, (tuple, list)):
+            raise TypeError("providers must be a tuple or list of str")
+        if any(not isinstance(provider, str) for provider in value):
+            raise TypeError("providers must contain only str")
+        return tuple(value)
+
     @property
     def providers(self) -> tuple[str, ...]:
         if getattr(self, "_providers", None) is None:
@@ -120,7 +125,7 @@ class ImageSearcher:
 
     @providers.setter
     def providers(self, value):
-        self._providers = None if value is None else tuple(value)
+        self._providers = self._normalized_providers(value)
 
     @property
     def ai_fallback(self) -> bool:

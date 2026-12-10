@@ -175,10 +175,23 @@ def _exited(process):
     )
 
 
-def _freeze(process, deadline):
+def _signal_live_group(process, sig):
     if _exited(process):
         return False
-    os.killpg(process.pid, signal.SIGSTOP)
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError as exc:
+        if _exited(process):
+            return False
+        raise boundary.BoundaryFailureError(
+            "Offline worker process group disappeared while the worker was live"
+        ) from exc
+    return True
+
+
+def _freeze(process, deadline):
+    if not _signal_live_group(process, signal.SIGSTOP):
+        return False
     while True:
         _remaining(deadline)
         state = os.waitid(
@@ -384,9 +397,8 @@ def _serve(
                     pending = snapshot[0], snapshot[1], pin
                     next_id += 1
             _remaining(deadline)
-            if _exited(process):
+            if not _signal_live_group(process, signal.SIGCONT):
                 return
-            os.killpg(process.pid, signal.SIGCONT)
             time.sleep(min(boundary._POLL_SECONDS, _remaining(deadline)))
     finally:
         if pending is not None:
