@@ -10,6 +10,19 @@ import pytest
 from autoshorts.modules.script_generator import ScriptGenerator
 
 
+def _api_response_mock():
+    """Mock response whose body stream mirrors whatever .json.return_value is set to.
+
+    Production code reads bodies via iter_content (wall-clock deadline), so mocks
+    must provide it; wiring it lazily from .json.return_value keeps existing
+    tests unchanged beyond this constructor swap.
+    """
+    m = Mock(name="api_response")
+    m.raise_for_status.return_value = None
+    m.iter_content = lambda chunk_size=65536: [json.dumps(m.json.return_value).encode()]
+    return m
+
+
 class TestScriptGenerator:
     """Test cases for ScriptGenerator class"""
 
@@ -39,7 +52,7 @@ class TestScriptGenerator:
     def test_generate_script_success(self, mock_post):
         """Test successful script generation"""
         # Mock API response
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -68,7 +81,7 @@ class TestScriptGenerator:
         mock_searcher_class.return_value = mock_searcher
 
         # Mock draft API response (Pass 1)
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -124,7 +137,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_empty_response_returns_empty(self, mock_post):
         """Test script generation with empty response returns empty list"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {"choices": [{"message": {"content": ""}}]}
         mock_response.raise_for_status.return_value = None
         mock_post.return_value = mock_response
@@ -138,7 +151,7 @@ class TestScriptGenerator:
     def test_generate_script_with_prompts_success(self, mock_post):
         """Test successful script generation with image prompts"""
         # Mock API response with JSON structure
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -173,7 +186,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_with_prompts_invalid_json(self, mock_post):
         """Test script generation with invalid JSON response"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [{"message": {"content": "invalid json content"}}]
         }
@@ -186,7 +199,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_from_metadata(self, mock_post):
         """Test script generation from video metadata"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -209,7 +222,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_from_metadata_with_web_search(self, mock_post):
         """Test script generation from metadata with web search"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -246,7 +259,7 @@ class TestScriptGenerator:
     @patch.object(ScriptGenerator, "_generate_title_from_script", return_value=None)
     def test_api_request_headers(self, mock_title, mock_post):
         """Test that API requests include proper headers"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [{"message": {"content": "test\npara2\npara3\npara4\npara5"}}]
         }
@@ -269,7 +282,7 @@ class TestScriptGenerator:
     @patch.object(ScriptGenerator, "_generate_title_from_script", return_value=None)
     def test_api_request_payload(self, mock_title, mock_post):
         """Test that API requests include proper payload structure"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [{"message": {"content": "test\npara2\npara3\npara4\npara5"}}]
         }
@@ -293,7 +306,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_with_special_characters(self, mock_post):
         """Test script generation with special characters"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -314,7 +327,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_with_markdown_formatting(self, mock_post):
         """Test script generation cleans markdown formatting"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -337,7 +350,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_single_paragraph_response(self, mock_post):
         """Test script generation with single paragraph splits correctly"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -359,7 +372,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_with_double_newlines(self, mock_post):
         """Test script generation with double newline separators"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -380,7 +393,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_insufficient_paragraphs(self, mock_post):
         """Test script generation returns what it gets, no padding"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [{"message": {"content": "Only one paragraph."}}]
         }
@@ -401,7 +414,7 @@ class TestScriptGenerator:
             "Daniel Vorcaro foi preso ao tentar deixar o país.",
         ]
         data = {"paragraphs": paragraphs}
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [{"message": {"content": json.dumps(data)}}]
         }
@@ -426,7 +439,7 @@ class TestScriptGenerator:
     def test_generate_script_with_context_empty_response(self, mock_post):
         """Test _generate_script_with_context returns None when no paragraphs key"""
         data = {"other_key": ["value"]}
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [{"message": {"content": json.dumps(data)}}]
         }
@@ -448,7 +461,7 @@ class TestScriptGenerator:
         mock_searcher_class.return_value = mock_searcher
 
         # Mock draft API response (Pass 1)
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -486,7 +499,7 @@ class TestScriptGenerator:
         self, mock_title, mock_post
     ):
         """Test script generation from metadata with very long description"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -528,7 +541,7 @@ class TestScriptGenerator:
         mock_searcher.format_context.return_value = "FONTES DA WEB:\n..."
         mock_searcher_class.return_value = mock_searcher
 
-        query_response = Mock()
+        query_response = _api_response_mock()
         query_response.json.return_value = {
             "choices": [
                 {
@@ -542,7 +555,7 @@ class TestScriptGenerator:
         }
         query_response.raise_for_status.return_value = None
 
-        text_response = Mock()
+        text_response = _api_response_mock()
         text_response.json.return_value = {
             "choices": [
                 {
@@ -560,7 +573,7 @@ class TestScriptGenerator:
         }
         text_response.raise_for_status.return_value = None
 
-        verification_response = Mock()
+        verification_response = _api_response_mock()
         verification_response.json.return_value = {
             "choices": [
                 {
@@ -578,7 +591,7 @@ class TestScriptGenerator:
         }
         verification_response.raise_for_status.return_value = None
 
-        title_response = Mock()
+        title_response = _api_response_mock()
         title_response.json.return_value = {
             "choices": [
                 {"message": {"content": json.dumps({"title": "Cl\u00e1ssico"})}}
@@ -640,7 +653,7 @@ class TestScriptGenerator:
         mock_searcher.format_context.return_value = "FONTES DA WEB:\n..."
         mock_searcher_class.return_value = mock_searcher
 
-        query_response = Mock()
+        query_response = _api_response_mock()
         query_response.json.return_value = {
             "choices": [
                 {
@@ -652,7 +665,7 @@ class TestScriptGenerator:
         }
         query_response.raise_for_status.return_value = None
 
-        text_response = Mock()
+        text_response = _api_response_mock()
         text_response.json.return_value = {
             "choices": [
                 {
@@ -670,7 +683,7 @@ class TestScriptGenerator:
         }
         text_response.raise_for_status.return_value = None
 
-        verification_response = Mock()
+        verification_response = _api_response_mock()
         verification_response.json.return_value = {
             "choices": [
                 {
@@ -699,7 +712,7 @@ class TestScriptGenerator:
         }
         verification_response.raise_for_status.return_value = None
 
-        title_response = Mock()
+        title_response = _api_response_mock()
         title_response.json.return_value = {
             "choices": [
                 {
@@ -746,7 +759,7 @@ class TestScriptGenerator:
         mock_searcher.format_context.return_value = "FONTES DA WEB:\n..."
         mock_searcher_class.return_value = mock_searcher
 
-        query_response = Mock()
+        query_response = _api_response_mock()
         query_response.json.return_value = {
             "choices": [
                 {"message": {"content": json.dumps({"queries": ["query1", "query2"]})}}
@@ -755,13 +768,13 @@ class TestScriptGenerator:
         query_response.raise_for_status.return_value = None
 
         final_json = json.dumps({"paragraphs": [f"P{i}" for i in range(1, 8)]})
-        final_response = Mock()
+        final_response = _api_response_mock()
         final_response.json.return_value = {
             "choices": [{"message": {"content": final_json}}]
         }
         final_response.raise_for_status.return_value = None
 
-        verification_response = Mock()
+        verification_response = _api_response_mock()
         verification_response.json.return_value = {
             "choices": [
                 {
@@ -779,7 +792,7 @@ class TestScriptGenerator:
         }
         verification_response.raise_for_status.return_value = None
 
-        title_response = Mock()
+        title_response = _api_response_mock()
         title_response.json.return_value = {
             "choices": [{"message": {"content": json.dumps({"title": "Test Title"})}}]
         }
@@ -811,7 +824,7 @@ class TestScriptGenerator:
         mock_searcher.search.return_value = None
         mock_searcher_class.return_value = mock_searcher
 
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -844,7 +857,7 @@ class TestScriptGenerator:
         mock_searcher.search_with_queries.return_value = None
         mock_searcher_class.return_value = mock_searcher
 
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -881,7 +894,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_draft_missing_draft_key(self, mock_post):
         """Test _generate_draft returns fallback when response has no draft key"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -907,7 +920,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_image_prompts_success(self, mock_post):
         """Test generate_image_prompts_from_script returns paired prompts"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [
                 {
@@ -952,7 +965,7 @@ class TestScriptGenerator:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_image_prompts_missing_key(self, mock_post):
         """Test generate_image_prompts_from_script returns empty list when key missing"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.json.return_value = {
             "choices": [{"message": {"content": json.dumps({"other_key": ["value"]})}}]
         }
@@ -998,7 +1011,7 @@ class TestScriptGeneratorEdgeCases:
     @patch("autoshorts.modules.script_generator.requests.post")
     def test_generate_script_http_error_returns_empty(self, mock_post):
         """Test script generation with HTTP error returns empty list"""
-        mock_response = Mock()
+        mock_response = _api_response_mock()
         mock_response.raise_for_status.side_effect = Exception("HTTP 500")
         mock_post.return_value = mock_response
 
@@ -1070,3 +1083,152 @@ class TestVoiceAndFiller:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+class TestFactVerificationFailClosed:
+    """Fact-checker corrections must never be silently dropped in favor of the
+    flagged original script (reproduction of the 2026-11-11 Flamengo failure,
+    where a 1-paragraph corrected script was zeroed and the original returned)."""
+
+    def _generator_with_searcher(self):
+        generator = ScriptGenerator(web_search=False)
+        generator.searcher = Mock()
+        generator.searcher.search_with_queries.return_value = [
+            {"title": "Fonte", "url": "https://example.com", "body": "dados"}
+        ]
+        generator.searcher.format_context.return_value = "FONTES DA WEB:\n..."
+        return generator
+
+    def test_collapsed_corrections_fail_closed_not_original(self):
+        """Corrections that collapse the script below 3 paragraphs must fail
+        closed: the original paragraphs were explicitly flagged by the
+        fact-checker, so returning them would narrate rejected claims."""
+        generator = self._generator_with_searcher()
+        collapsed = {
+            "verified": False,
+            "corrections": [{"claim": "87% de chances", "correction": "87,2%"}],
+            "paragraphs": ["Parágrafo único fundido pela checagem."],
+        }
+        original = ["P1", "P2", "P3", "P4", "P5"]
+        with patch.object(
+            ScriptGenerator, "_make_json_api_call", side_effect=[collapsed, collapsed]
+        ):
+            result = generator._verify_factual_claims(original, "assunto teste")
+        assert result == []
+
+    def test_structure_rebuilt_deterministically_from_corrected_text(self):
+        """Short checker-corrected scripts are restructured by verbatim
+        sentence splitting: full text coverage, order and wording preserved,
+        no LLM rewrite in the acceptance path."""
+        generator = self._generator_with_searcher()
+        corrected_paragraphs = [
+            "O Flamengo venceu o Palmeiras por 2 a 1. Foi na 35\u00aa rodada. "
+            "O xG ficou em 4.78 para o l\u00edder.",
+            "J. Arias marcou aos 12 minutos. Restam tr\u00eas rodadas.",
+        ]
+        attempt = {
+            "verified": False,
+            "corrections": [{"claim": "45 mil", "correction": "46 mil"}],
+            "paragraphs": corrected_paragraphs,
+        }
+        original = ["P1 errado 45 mil", "P2", "P3", "P4", "P5"]
+        with patch.object(
+            ScriptGenerator, "_make_json_api_call", side_effect=[attempt, attempt]
+        ):
+            result = generator._verify_factual_claims(original, "assunto teste")
+        assert 3 <= len(result) <= 5
+        # verbatim coverage in order: joining the result reproduces the
+        # corrected text exactly (whitespace-normalized)
+        corrected_text = " ".join(corrected_paragraphs)
+        assert " ".join(result) == corrected_text
+        assert "4.78" in corrected_text and "J. Arias" in " ".join(result)
+        # no semantic drift is possible: every sentence is a verbatim slice
+        for paragraph in result:
+            assert paragraph in corrected_text
+        assert "P1 errado" not in " ".join(result)
+
+    def test_split_never_breaks_abbreviations_decimals_or_initials(self):
+        """Split points are real sentence ends only: 'Dr. Abel', 'J. Arias',
+        '4.78', '87,2%' and '6x1' must survive intact."""
+        split = ScriptGenerator._split_into_paragraphs(
+            [
+                "O Dr. Abel reclamou do lance. J. Arias fez 1 gol e o xG foi 4.78. "
+                "O placar foi 6x1.",
+                "A chance era 87,2% segundo a UFMG. Restam 3 rodadas.",
+            ],
+            5,
+        )
+        assert len(split) == 5
+        joined = " ".join(split)
+        assert "Dr. Abel" in joined
+        assert "J. Arias" in joined
+        assert "4.78" in joined
+        assert "87,2%" in joined
+        assert "6x1" in joined
+        for fragment in ["Dr.", "J."]:
+            # abbreviation/initial never ends a paragraph
+            for paragraph in split:
+                assert not paragraph.rstrip().endswith(fragment)
+
+    def test_semantic_reversal_cannot_be_introduced(self):
+        """Counterexample to numeric-only guards: reversing winner/loser keeps
+        the same numbers, so the restructure must be verbatim by construction.
+        A flipped claim cannot appear because output is slices of the input."""
+        generator = self._generator_with_searcher()
+        attempt = {
+            "verified": False,
+            "corrections": [
+                {"claim": "Palmeiras venceu", "correction": "Flamengo venceu"}
+            ],
+            "paragraphs": [
+                "O Flamengo venceu o Palmeiras. Foi 2 a 1 no Nubank Parque. "
+                "A torcida lotou o est\u00e1dio.",
+            ],
+        }
+        original = ["P1", "P2", "P3", "P4", "P5"]
+        with patch.object(
+            ScriptGenerator, "_make_json_api_call", side_effect=[attempt, attempt]
+        ):
+            result = generator._verify_factual_claims(original, "assunto teste")
+        # 3 sentences -> 3 paragraphs, verbatim
+        assert result == [
+            "O Flamengo venceu o Palmeiras.",
+            "Foi 2 a 1 no Nubank Parque.",
+            "A torcida lotou o est\u00e1dio.",
+        ]
+
+    def test_inconclusive_verification_keeps_originals(self):
+        """API failure with no factual verdict is not a rejection: keep the
+        original paragraphs (verification could not run)."""
+        generator = self._generator_with_searcher()
+        original = ["P1", "P2", "P3", "P4", "P5"]
+        with patch.object(
+            ScriptGenerator,
+            "_make_json_api_call",
+            side_effect=RuntimeError("api down"),
+        ):
+            result = generator._verify_factual_claims(original, "assunto teste")
+        assert result == original
+
+    def test_empty_script_and_zero_target_are_safe(self):
+        """Empty input must not reach divmod with n=0 (Kilo WARNING on 1af15f8)."""
+        generator = self._generator_with_searcher()
+        assert generator._verify_factual_claims([], "assunto teste") == []
+        assert ScriptGenerator._split_into_paragraphs(["Um. Dois. Três."], 0) == []
+        assert ScriptGenerator._split_into_paragraphs([], 5) == []
+
+    def test_extended_ptbr_titles_never_split(self):
+        """Titles like Dom., Frei., Eng. and S. (São) are not split points."""
+        split = ScriptGenerator._split_into_paragraphs(
+            [
+                "Dom Pedro assinou o ato. Frei Caneca liderou a revolta. "
+                "O Eng. Souza calculou o xG em 4.78.",
+                "S. Paulo venceu por 2 a 1. Restam 3 rodadas.",
+            ],
+            5,
+        )
+        joined = " ".join(split)
+        assert "Dom Pedro" in joined and "Frei Caneca" in joined
+        assert "Eng. Souza" in joined and "S. Paulo" in joined
+        for paragraph in split:
+            assert not paragraph.rstrip().endswith(("Dom.", "Frei.", "Eng.", "S."))

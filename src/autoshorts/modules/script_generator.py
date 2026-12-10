@@ -1,13 +1,14 @@
 import json
 import re
 import time
+from typing import Any
 
 import requests  # type: ignore[import-untyped]
 
 from .config import (
     API_KEY,
-    API_TIMEOUT_IMAGE,
     API_TIMEOUT_TEXT,
+    API_TIMEOUT_TEXT_TOTAL,
     API_URL,
     MODEL_TEXT,
 )
@@ -16,6 +17,55 @@ from .utils import strip_markdown
 from .web_search import WebSearcher
 
 FALLBACK_PARAGRAPHS: list[str] = []
+
+
+class TotalDeadlineExceeded(requests.RequestException):
+    """Total wall-clock deadline for one API call was exceeded mid-response."""
+
+
+def _post_with_deadline(
+    url: str,
+    *,
+    headers: dict,
+    payload: dict,
+    connect_timeout: float = 10,
+    read_timeout: float,
+    total_deadline: float,
+) -> bytes:
+    """POST and read the full body, aborting once ``total_deadline`` seconds pass.
+
+    requests' ``timeout`` only bounds connecting and the gap *between* bytes,
+    so a response that keeps trickling one byte at a time can run forever
+    without ever timing out (observed 2026-11-17: a render slept 59 minutes on
+    recv and produced zero artifacts). urllib3's ``read(n)`` blocks until n
+    bytes arrive or the stream ends, so the body is consumed one byte at a
+    time and the wall-clock deadline is checked between socket reads; the
+    worst-case overshoot is one ``read_timeout``. (Closing the response from
+    another thread does not reliably interrupt a blocked recv on Linux.)
+    """
+    response: requests.Response | None = None
+    try:
+        response = requests.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=(connect_timeout, read_timeout),
+            stream=True,
+        )
+        response.raise_for_status()
+        deadline = time.monotonic() + total_deadline
+        chunks: list[bytes] = []
+        for chunk in response.iter_content(chunk_size=1):
+            chunks.append(chunk)
+            if time.monotonic() > deadline:
+                raise TotalDeadlineExceeded(
+                    f"total deadline of {total_deadline}s exceeded "
+                    f"(read timeout {read_timeout}s is only inter-byte)"
+                )
+        return b"".join(chunks)
+    finally:
+        if response is not None:
+            response.close()
 
 
 class ScriptGenerator:
@@ -100,19 +150,26 @@ class ScriptGenerator:
                 log("Script generated with web sources", "SUCCESS")
                 # Step 4: post-generation fact verification
                 script = self._verify_factual_claims(script, subject)
-                self.generated_title = self._generate_title_from_script(script, subject)
-                log("Script verified", "SUCCESS")
-                return script
+                if script:
+                    self.generated_title = self._generate_title_from_script(
+                        script, subject
+                    )
+                    log("Script verified", "SUCCESS")
+                    return script
+                log("Script discarded: fact verification failed closed", "ERROR")
 
             # Try to repair instead of full regeneration
             repair = self._repair_paragraphs(cleaned, subject, 5)
             if repair and len(repair) >= 3:
                 log("Script repaired after validation", "SUCCESS")
-                script = repair
-                script = self._verify_factual_claims(script, subject)
-                self.generated_title = self._generate_title_from_script(script, subject)
-                log("Script verified", "SUCCESS")
-                return script
+                script = self._verify_factual_claims(repair, subject)
+                if script:
+                    self.generated_title = self._generate_title_from_script(
+                        script, subject
+                    )
+                    log("Script verified", "SUCCESS")
+                    return script
+                log("Repair discarded: fact verification failed closed", "ERROR")
 
             log("Script generation with context failed or produced filler", "WARNING")
         else:
@@ -171,21 +228,25 @@ class ScriptGenerator:
                 if paragraphs:
                     log("Script generated with web sources", "SUCCESS")
                     paragraphs = self._verify_factual_claims(paragraphs, subject)
-                    self.generated_title = self._generate_title_from_script(
-                        paragraphs, subject
-                    )
-                    log("Script verified", "SUCCESS")
-                    return paragraphs, []
+                    if paragraphs:
+                        self.generated_title = self._generate_title_from_script(
+                            paragraphs, subject
+                        )
+                        log("Script verified", "SUCCESS")
+                        return paragraphs, []
+                    log("Script discarded: fact verification failed closed", "ERROR")
 
                 # Try to repair instead of full regeneration
                 repair = self._repair_paragraphs(cleaned, subject, 7)
                 if repair and len(repair) >= 3:
                     log("Script repaired after validation", "SUCCESS")
                     paragraphs = self._verify_factual_claims(repair, subject)
-                    self.generated_title = self._generate_title_from_script(
-                        paragraphs, subject
-                    )
-                    return paragraphs, []
+                    if paragraphs:
+                        self.generated_title = self._generate_title_from_script(
+                            paragraphs, subject
+                        )
+                        return paragraphs, []
+                    log("Repair discarded: fact verification failed closed", "ERROR")
 
             log("Script generation with context failed or produced filler", "WARNING")
         else:
@@ -299,6 +360,8 @@ class ScriptGenerator:
 
     def _verify_factual_claims(self, paragraphs: list, subject: str) -> list:
         """Cross-check dates, scores, tabus, and numbers in script against web search results."""
+        if not paragraphs:
+            return paragraphs
         script_text = " ".join(paragraphs)
         verification_queries: list[str] = []
 
@@ -387,24 +450,28 @@ class ScriptGenerator:
         )
         target_count = len(paragraphs)
         prev_count = 0
+        corrections_flagged = False
+        corrected_best: list = []
         for attempt in range(2):
             try:
                 prompt = user_prompt
-                if attempt == 1 and prev_count != target_count:
-                    prompt += (
-                        f"\n\nCORREÇÃO: Na tentativa anterior você retornou "
-                        f"{prev_count} parágrafos, "
-                        f"mas o script original tem {target_count}. "
-                        f"Retorne EXATAMENTE {target_count} parágrafos. "
-                        f"Não mescle, não remova, não junte parágrafos. "
-                        f"Apenas corrija erros factuais mantendo a estrutura original."
-                    )
+                if attempt == 1:
+                    if prev_count != target_count:
+                        prompt += (
+                            f"\n\nCORREÇÃO: Na tentativa anterior você retornou "
+                            f"{prev_count} parágrafos, "
+                            f"mas o script original tem {target_count}. "
+                            f"Retorne EXATAMENTE {target_count} parágrafos. "
+                            f"Não mescle, não remova, não junte parágrafos. "
+                            f"Apenas corrija erros factuais mantendo a estrutura original."
+                        )
                 data = self._make_json_api_call(system_prompt, prompt)
                 corrected = data.get("paragraphs") or []
                 prev_count = len(corrected)
                 corrections = data.get("corrections") or []
                 is_verified = data.get("verified", False)
                 if corrections:
+                    corrections_flagged = True
                     log(
                         f"Fact verification: {len(corrections)} corrections applied",
                         "WARNING",
@@ -415,11 +482,12 @@ class ScriptGenerator:
                             "INFO",
                         )
                     corrected = self._validate_paragraphs(corrected)
-                    corrected = self._ensure_paragraph_count(corrected, target_count)
+                    if corrected:
+                        corrected_best = corrected
                 elif is_verified:
                     log("Fact verification: all claims match sources", "SUCCESS")
                 if corrected and len(corrected) >= 3:
-                    return corrected
+                    return self._ensure_paragraph_count(corrected, target_count)
                 log(
                     f"Verification returned {len(corrected)} paragraphs, need >= 3, retrying...",
                     "WARNING",
@@ -427,9 +495,79 @@ class ScriptGenerator:
             except Exception as e:
                 log(f"Fact verification attempt {attempt + 1} failed: {e}", "WARNING")
                 corrected = []
-        if paragraphs and len(paragraphs) >= 3:
-            return paragraphs
+        if corrections_flagged:
+            # The checker rejected claims in the original script. Paragraph
+            # count is structure, not factual acceptance: rebuild structure
+            # deterministically from the checker-corrected text itself (no
+            # LLM rewrite, so no fact can be added, dropped or rephrased).
+            if corrected_best:
+                split = self._split_into_paragraphs(corrected_best, target_count)
+                if len(split) >= 3:
+                    log(
+                        "Paragraph structure rebuilt deterministically from "
+                        "checker-corrected text",
+                        "INFO",
+                    )
+                    return split
+            # A structurally valid corrected script could not be produced:
+            # fail closed instead of narrating the flagged original.
+            log(
+                "Fact verification flagged corrections but produced no valid "
+                "corrected script; refusing to narrate the flagged original",
+                "ERROR",
+            )
+            return []
+        log(
+            "Fact verification inconclusive (no verdict from checker); keeping "
+            "original paragraphs",
+            "WARNING",
+        )
         return paragraphs
+
+    _SENTENCE_SPLIT_ABBREV = re.compile(
+        r"\b(?:dr|dra|sr|sra|srta|prof|profa|pe|etc|obs|vs|pag|tel|av|jr"
+        r"|sao|sant|dom|bis|frei|med|eng|arq|sec|gen|cel|maj|cap|ten|sgt)\.",
+        re.IGNORECASE,
+    )
+    # Initials ("J. Arias"): an uppercase letter that is its own token, so
+    # all-caps words like "UFMG." do not get masked.
+    _SENTENCE_SPLIT_INITIAL = re.compile(r"(?<![A-Za-zÀ-ú0-9])[A-ZÀ-Ú]\.")
+
+    @classmethod
+    def _split_into_paragraphs(cls, paragraphs: list, target: int) -> list:
+        """Rebuild paragraph structure deterministically from corrected text.
+
+        Splits at sentence boundaries only, preserving every sentence
+        verbatim and in order - no content is added, removed, reordered or
+        rephrased, so no fact can drift. Abbreviations ("Dr."), initials
+        ("J. Arias"), decimals ("4.78", "87,2%") and scores ("6x1") are
+        never split points. Returns [] when fewer than 3 sentences exist.
+        """
+        masked: list[str] = []
+        for p in paragraphs:
+            # Two passes: abbreviation matching is case-insensitive, but the
+            # initial guard must stay case-sensitive or every lowercase
+            # sentence-ending letter would be masked.
+            p = cls._SENTENCE_SPLIT_ABBREV.sub(lambda m: m.group(0)[:-1] + "<DOT>", p)
+            p = cls._SENTENCE_SPLIT_INITIAL.sub(lambda m: m.group(0)[:-1] + "<DOT>", p)
+            masked.append(p)
+        sentences: list[str] = []
+        for p in masked:
+            for s in re.split(r"(?<=[.!?…])\s+", p):
+                s = s.strip().replace("<DOT>", ".")
+                if s:
+                    sentences.append(s)
+        if len(sentences) < 3 or target < 1:
+            return []
+        n = min(target, len(sentences))
+        base, extra = divmod(len(sentences), n)
+        result: list[str] = []
+        idx = 0
+        for i in range(n):
+            take = base + (1 if i < extra else 0)
+            result.append(" ".join(sentences[idx : idx + take]))
+            idx += take
+        return result
 
     # ── Title generation ─────────────────────────────────────────────────
 
@@ -554,7 +692,7 @@ class ScriptGenerator:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -565,14 +703,14 @@ class ScriptGenerator:
         }
         for attempt in range(2):
             try:
-                response = requests.post(
+                body = _post_with_deadline(
                     self.api_url,
                     headers=headers,
-                    json=payload,
-                    timeout=API_TIMEOUT_IMAGE,
+                    payload=payload,
+                    read_timeout=API_TIMEOUT_TEXT,
+                    total_deadline=API_TIMEOUT_TEXT_TOTAL,
                 )
-                response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
+                content = json.loads(body)["choices"][0]["message"]["content"]
                 if content and content.strip():
                     result = json.loads(content)
                     if not isinstance(result, dict):
@@ -598,7 +736,7 @@ class ScriptGenerator:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -608,11 +746,14 @@ class ScriptGenerator:
         }
 
         try:
-            response = requests.post(
-                self.api_url, headers=headers, json=payload, timeout=API_TIMEOUT_TEXT
+            body = _post_with_deadline(
+                self.api_url,
+                headers=headers,
+                payload=payload,
+                read_timeout=API_TIMEOUT_TEXT,
+                total_deadline=API_TIMEOUT_TEXT_TOTAL,
             )
-            response.raise_for_status()
-            response_data = response.json()
+            response_data = json.loads(body)
 
             if isinstance(response_data, list):
                 log("API returned a list, attempting to extract content...", "WARNING")
@@ -708,11 +849,7 @@ class ScriptGenerator:
         """Strip markdown and warn about style without silently deleting facts."""
         if not paragraphs:
             return []
-        cleaned = [
-            strip_markdown(p)
-            for p in paragraphs
-            if isinstance(p, str)
-        ]
+        cleaned = [strip_markdown(p) for p in paragraphs if isinstance(p, str)]
         legacy_flagged = sum(ScriptGenerator._is_filler(p) for p in cleaned)
         if legacy_flagged:
             log(
