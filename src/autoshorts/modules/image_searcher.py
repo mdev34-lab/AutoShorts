@@ -83,8 +83,10 @@ class ImageSearcher:
         min_height: int = IMAGE_MIN_HEIGHT,
         max_per_query: int = IMAGE_SEARCH_PER_QUERY,
         context_query: str | None = None,
+        context_subject: str | None = None,
     ):
         self.context_query = (context_query or "").strip()
+        self.context_subject = context_subject or ""
         self._used_context_urls: set[str] = set()
         self.target_width = target_width
         self.target_height = target_height
@@ -617,12 +619,20 @@ class ImageSearcher:
             )
             raw = [r for r in self.search_images(ctx_query) if not self._is_nsfw(r)]
             found = image_sources.filter_ddg_results(ctx_query, raw)
-            kept = [
-                c
-                for c in found
-                if c.url not in self._used_context_urls
-                and not image_sources.has_contradictory_number(query, c.title)
-            ]
+            kept = []
+            for candidate in found:
+                if (
+                    candidate.url in self._used_context_urls
+                    or image_sources.has_contradictory_number(query, candidate.title)
+                ):
+                    continue
+                reason = image_sources.context_asset_rejection(
+                    query, self.context_subject, candidate.title, candidate.url
+                )
+                if reason:
+                    log(f"  Rejected topic candidate: {reason}", "INFO")
+                    continue
+                kept.append(candidate)
             if not kept:
                 continue
             for candidate in kept:

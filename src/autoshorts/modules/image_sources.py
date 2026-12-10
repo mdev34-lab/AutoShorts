@@ -550,6 +550,42 @@ def fit_evidence(query: str, title: str, context: str = "") -> str | None:
     return ",".join(sorted(query_tokens))
 
 
+_NAMED_COMPETITIONS = {
+    "brasileirao": re.compile(r"\b(?:brasileirao|campeonato brasileiro)\b"),
+    "copa-do-brasil": re.compile(r"\b(?:copa do brasil|copa rei)\b"),
+    "club-world-cup": re.compile(r"\b(?:mundial de clubes|club world cup)\b"),
+}
+
+
+def _named_competitions(text: str) -> set[str]:
+    normalized = _normalize(text)
+    return {
+        name
+        for name, pattern in _NAMED_COMPETITIONS.items()
+        if pattern.search(normalized)
+    }
+
+
+def context_asset_rejection(
+    scene: str, subject: str, title: str, url: str
+) -> str | None:
+    """Exclude video thumbnails and positive competition conflicts in this tier."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return "invalid candidate URL"
+    if host in {"i.ytimg.com", "img.youtube.com"} and parts.path.startswith(
+        ("/vi/", "/vi_webp/")
+    ):
+        return "video thumbnail is not an editorial photo"
+    expected = _named_competitions(scene) or _named_competitions(subject)
+    stated = _named_competitions(title)
+    if len(expected) == 1 and stated and expected.isdisjoint(stated):
+        return "candidate title names a different competition"
+    return None
+
+
 def is_agency_host(url: str) -> bool:
     host = (urlsplit(url).hostname or "").casefold()
     return any(agency in host for agency in WATERMARKED_AGENCY_DOMAINS)

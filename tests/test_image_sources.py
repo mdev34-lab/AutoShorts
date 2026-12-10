@@ -1736,3 +1736,93 @@ class TestTierFallthroughOnFailedDownloads:
         record = json.loads(sidecar.read_text())
         assert record["image_url"] == next_url
         assert record["fit"].startswith("context-query:'Flamengo título'")
+
+
+@pytest.mark.parametrize(
+    "scene, subject, title, url, rejected",
+    [
+        (
+            "Flamengo Palmeiras Arias Samuel Lino futebol",
+            "Flamengo campeão brasileiro",
+            "Flamengo x Palmeiras - YouTube",
+            "https://i.ytimg.com/vi/example/maxresdefault.jpg",
+            True,
+        ),
+        (
+            "Flamengo troféu Campeonato Brasileiro torcida",
+            "Flamengo",
+            "Flamengo recebe troféu no Mundial de Clubes",
+            "https://news.example/trophy.jpg",
+            True,
+        ),
+        (
+            "Flamengo torcida",
+            "Flamengo campeão no Brasileirão",
+            "Flamengo na Copa Rei",
+            "https://news.example/trophy.jpg",
+            True,
+        ),
+        (
+            "Flamengo Copa do Brasil",
+            "Flamengo no Brasileirão",
+            "Flamengo na Copa Rei",
+            "https://news.example/crest.jpg",
+            False,
+        ),
+        (
+            "Flamengo Brasileirão",
+            "",
+            "Escudo do Flamengo no Campeonato Brasileiro",
+            "https://news.example/crest.jpg",
+            False,
+        ),
+        (
+            "Flamengo Brasileirão",
+            "",
+            "Flamengo levantando uma copa",
+            "https://news.example/trophy.jpg",
+            False,
+        ),
+        (
+            "Flamengo torcida",
+            "Flamengo",
+            "Flamengo no Mundial de Clubes",
+            "https://news.example/game.jpg",
+            False,
+        ),
+        (
+            "Flamengo Brasileirão e Copa do Brasil",
+            "",
+            "Flamengo no Mundial de Clubes",
+            "https://news.example/game.jpg",
+            False,
+        ),
+        (
+            "Flamengo Brasileirão",
+            "",
+            "Flamengo no Brasileirão e no Mundial de Clubes",
+            "https://news.example/game.jpg",
+            False,
+        ),
+    ],
+)
+def test_context_asset_rejection_requires_thumbnail_or_clear_competition_conflict(
+    scene, subject, title, url, rejected
+):
+    assert (
+        bool(image_sources.context_asset_rejection(scene, subject, title, url))
+        is rejected
+    )
+
+
+def test_video_thumbnail_rule_only_applies_to_contextual_ddg(monkeypatch):
+    from autoshorts.modules import image_searcher as mod
+
+    monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
+    monkeypatch.setattr(mod, "IMAGE_PROVIDERS", ["ddg"])
+    searcher = mod.ImageSearcher(context_query="Flamengo")
+    url = "https://i.ytimg.com/vi/example/maxresdefault.jpg"
+    hit = {"image": url, "title": "Flamengo Palmeiras torcida no estádio"}
+    monkeypatch.setattr(searcher, "search_images", lambda query: [hit])
+    assert [c.url for c in searcher._candidates("Flamengo Palmeiras")] == [url]
+    assert list(searcher._context_candidate_batches("Flamengo Palmeiras")) == []
