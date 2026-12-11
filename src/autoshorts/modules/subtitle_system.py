@@ -12,6 +12,7 @@ Performance improvements:
 - Reduced clip creation overhead
 """
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from .config import (
     SUBTITLE_START_Y_RATIO,
 )
 from .logging_system import log
+from .script_generator import strip_observed_narration_corruption
 from .utils import strip_markdown
 
 # SUBTITLE_FONT_SIZE is calibrated for a 720px-wide frame. Scale it with the
@@ -40,6 +42,15 @@ from .utils import strip_markdown
 # output resolution (e.g. 1080px wide -> 1.5x), instead of shrinking relative
 # to the frame as resolution increases.
 _SUBTITLE_BASE_WIDTH = 720
+
+# Literal placeholders sometimes carried by previously generated tracks. Do not
+# remove arbitrary scripts, accent marks, or ordinary punctuation.
+_CAPTION_PLACEHOLDERS = str.maketrans({"\ufffd": " ", "\u25a1": " ", "\u25af": " "})
+
+
+def _clean_caption_text(text: str) -> str:
+    text = strip_observed_narration_corruption(text).translate(_CAPTION_PLACEHOLDERS)
+    return re.sub(r" +([,.!?;:])", r"\1", " ".join(text.split()))
 
 
 def _effective_font_size(frame_width: int) -> int:
@@ -177,7 +188,7 @@ class SubtitleGenerator:
             combined_text.replace('"', "").replace("\n", " ")
         ).strip()
 
-        words = cleaned_text.split()
+        words = _clean_caption_text(cleaned_text).split()
         chunks = []
         for i in range(0, len(words), 5):
             chunk = " ".join(words[i : i + 5])
@@ -214,7 +225,7 @@ class SubtitleGenerator:
         vtt_lines = ["WEBVTT", ""]
         index = 1
         for sentence, start, end in timings:
-            words = sentence.split()
+            words = _clean_caption_text(sentence).split()
             if not words:
                 continue
             # Balanced chunks of at most 5 words: avoids a 1-word trailing cue
@@ -364,7 +375,7 @@ class SubtitleRenderer:
         try:
             vtt = webvtt.read(vtt_path)
             for caption in vtt:
-                text = caption.text.strip()
+                text = _clean_caption_text(caption.text)
                 if not text:
                     continue
 
@@ -466,7 +477,7 @@ class SubtitleRenderer:
         try:
             vtt = webvtt.read(vtt_path)
             for caption in vtt:
-                text = caption.text.strip()
+                text = _clean_caption_text(caption.text)
                 if not text:
                     continue
 

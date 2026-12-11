@@ -19,6 +19,25 @@ from .web_search import WebSearcher
 FALLBACK_PARAGRAPHS: list[str] = []
 
 
+# Recognize the observed malformed verb, not arbitrary written languages.
+_NARRATION_CORRUPTION = re.compile(
+    r"(?:\u4fdd\u8bc1(?:\s*[,;]\s*|\s+)\u4fdd\u8bc1(?:\s*[,;]\s*|\s+)\u4fdd\u8bc1"
+    r"|\u4fdd\u8bc1(?:iko|iu)\b)",
+    re.IGNORECASE,
+)
+
+
+def strip_observed_narration_corruption(text: str) -> str:
+    """Remove only the known malformed sequence from legacy captions."""
+    return _NARRATION_CORRUPTION.sub(" ", text)
+
+
+def has_observed_narration_corruption(paragraphs: list[str]) -> bool:
+    return any(
+        _NARRATION_CORRUPTION.search(p) for p in paragraphs if isinstance(p, str)
+    )
+
+
 class TotalDeadlineExceeded(requests.RequestException):
     """Total wall-clock deadline for one API call was exceeded mid-response."""
 
@@ -460,6 +479,7 @@ class ScriptGenerator:
         prev_count = 0
         corrections_flagged = False
         corrected_best: list = []
+        retry_corruption = False
         for attempt in range(2):
             try:
                 prompt = user_prompt
@@ -473,8 +493,22 @@ class ScriptGenerator:
                             f"Não mescle, não remova, não junte parágrafos. "
                             f"Apenas corrija erros factuais mantendo a estrutura original."
                         )
+                    if retry_corruption:
+                        prompt += (
+                            "\n\nA narração anterior continha texto corrompido. "
+                            "Reescreva o trecho afetado em português claro, "
+                            "usando apenas fatos verificados. Não repita o texto corrompido."
+                        )
                 data = self._make_json_api_call(system_prompt, prompt)
                 proposed = data.get("paragraphs") or []
+                if has_observed_narration_corruption(proposed):
+                    retry_corruption = True
+                    prev_count = len(proposed)
+                    corrections_flagged = True
+                    log(
+                        "Fact-checker returned malformed narration; retrying", "WARNING"
+                    )
+                    continue
                 corrected = self._strip_verification_leakage(proposed)
                 removed_commentary = corrected != proposed
                 if removed_commentary:

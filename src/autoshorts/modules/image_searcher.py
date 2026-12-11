@@ -296,7 +296,10 @@ class ImageSearcher:
                 return ALLOW_UNVERIFIED_IMAGES
         return True
 
-    def get_images(self, prompts: list[str]) -> list[str]:
+    def get_images(
+        self, prompts: list[str], *, skip_unfilled: bool = False
+    ) -> list[str]:
+        """Return accepted images in prompt order; optionally skip empty web slots."""
         img_paths = []
         total = len(prompts)
 
@@ -388,6 +391,12 @@ class ImageSearcher:
                     break
             if not downloaded:
                 if not IMAGE_AI_FALLBACK:
+                    if skip_unfilled:
+                        log(
+                            "No admissible image for this optional scene; skipping",
+                            "WARNING",
+                        )
+                        continue
                     log(
                         f"  No image for '{prompt[:60]}': every web candidate "
                         "failed and the AI fallback is disabled "
