@@ -54,18 +54,21 @@ def test_legacy_placeholder_only_cue_does_not_render(tmp_path, monkeypatch, mode
 
 
 def test_optional_web_slots_skip_only_misses_without_enabling_ai(monkeypatch, tmp_path):
-    searcher = images.ImageSearcher()
-    monkeypatch.setattr(images, "IMAGE_AI_FALLBACK", False)
+    searcher = images.ImageSearcher(ai_fallback=False)
+    monkeypatch.setattr(images, "IMAGE_AI_FALLBACK", True)
     monkeypatch.setattr(images, "IMAGE_CACHE_DIR", tmp_path)
     monkeypatch.setattr(
-        searcher, "_usable_cache", lambda path, prompt: prompt != "missing"
+        searcher, "_instance_usable_cache", lambda path, prompt: prompt != "missing"
+    )
+    monkeypatch.setattr(
+        searcher, "_cached_pixel_gate", lambda path, prompt: (True, None)
     )
     monkeypatch.setattr(searcher, "_candidates", lambda prompt: [])
     monkeypatch.setattr(searcher, "_write_credits_file", Mock())
     monkeypatch.setattr(searcher, "_fallback_to_ai", Mock())
     prompts = ["first", "missing", "third", "fourth"]
     expected = [
-        str(tmp_path / f"{searcher._cache_key(p)}.jpg")
+        str(tmp_path / f"{searcher._instance_cache_key(p)}.jpg")
         for p in ("first", "third", "fourth")
     ]
     assert searcher.get_images(prompts, skip_unfilled=True) == expected
