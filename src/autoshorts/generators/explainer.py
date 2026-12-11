@@ -1,4 +1,5 @@
 import hashlib
+import math
 import random
 import shutil
 import tempfile
@@ -52,6 +53,14 @@ from ..modules import (
     setup_directories,
 )
 from ..modules.image_sources import context_query_from_subject, entity_web_query
+from ..modules.script_generator import has_observed_narration_corruption
+
+
+def _image_scene_count(audio_duration: float, seconds_per_scene: float) -> int:
+    """Round up so longer narration does not stretch shots past the target."""
+    if not math.isfinite(seconds_per_scene) or seconds_per_scene <= 0:
+        seconds_per_scene = 3.0
+    return max(3, math.ceil(audio_duration / seconds_per_scene))
 
 
 class ExplainerGenerator:
@@ -123,6 +132,9 @@ class ExplainerGenerator:
                 )
                 return False
             log(f"Generated script with {len(script)} paragraphs")
+            if has_observed_narration_corruption(script):
+                log("Malformed narration detected; stopping before TTS", "ERROR")
+                return False
             self.metadata.description = " ".join(script)
 
             log("Step 3: Generating TTS audio...")
@@ -181,7 +193,14 @@ class ExplainerGenerator:
         num_images: int = 0,
         prompts: list | None = None,
     ) -> list:
-        if prompts is not None and len(prompts) > 0:
+        def get_web_images(searcher: ImageSearcher, queries: list[str]) -> list[str]:
+            if self.images_only:
+                return searcher.get_images(queries, skip_unfilled=True)
+            return searcher.get_images(queries)
+
+        if prompts is not None:
+            if not prompts:
+                return []
             if isinstance(prompts[0], dict):
                 paired = prompts
             else:
@@ -191,7 +210,7 @@ class ExplainerGenerator:
                     # provenance/fit gates (and its IMAGE_AI_FALLBACK=off
                     # abort), never straight to the metered AI API. The AI
                     # path stays for an explicitly selected image_source=ai.
-                    return ImageSearcher().get_images(prompts)
+                    return get_web_images(ImageSearcher(), prompts)
                 return self._call_pollinations_api(prompts)
         else:
             paired = self.script_generator.generate_image_prompts_from_script(
@@ -204,7 +223,7 @@ class ExplainerGenerator:
                 context_query=context_query_from_subject(subject),
                 context_subject=subject,
             )
-            return searcher.get_images(queries)
+            return get_web_images(searcher, queries)
 
         ai_prompts = [p["ai_prompt"] for p in paired]
         return self._call_pollinations_api(ai_prompts)
@@ -264,6 +283,9 @@ class ExplainerGenerator:
                     "ERROR",
                 )
                 return False
+            if has_observed_narration_corruption(paragraphs):
+                log("Malformed narration detected; stopping before TTS", "ERROR")
+                return False
             self.metadata.description = " ".join(paragraphs)
 
             log("Step 2: Generating TTS audio...")
@@ -273,8 +295,12 @@ class ExplainerGenerator:
 
             log("Step 3: Calculating image count from TTS duration...")
             audio = AudioFileClip(audio_path)
-            num_images = max(3, int(audio.duration / SCENE_DURATION_SECONDS))
-            log(f"TTS: {audio.duration:.1f}s -> {num_images} images")
+            try:
+                duration = audio.duration
+            finally:
+                audio.close()
+            num_images = _image_scene_count(duration, SCENE_DURATION_SECONDS)
+            log(f"TTS: {duration:.1f}s -> target of {num_images} images")
 
             log("Step 4: Generating image prompts from script...")
             image_prompts = self.script_generator.generate_image_prompts_from_script(
@@ -290,6 +316,12 @@ class ExplainerGenerator:
                 log(f"Only {len(img_paths)} images, need >= 3", "ERROR")
                 return False
 
+            if len(img_paths) < num_images:
+                log(
+                    f"Using {len(img_paths)} of {num_images} requested images; "
+                    "the target pace may be slower",
+                    "WARNING",
+                )
             log("Step 6: Composing video...")
             self._create_flux_video(
                 img_paths, audio_path, paragraphs, self.output, self.metadata
@@ -399,7 +431,7 @@ class ExplainerGenerator:
             clip = (
                 ImageClip(path)
                 .with_duration(dur_per_img)
-                .resized(new_size=(1080, 1920))
+                .resized(new_size=(VIDEO_WIDTH, VIDEO_HEIGHT))
             )
             if i == 0 and OPENING_ANIMATION_ENABLED:
                 clip = compositor._apply_opening_animation(

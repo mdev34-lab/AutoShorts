@@ -440,9 +440,8 @@ class TestExplainerGenerator:
     async def test_images_only_render_not_invoked_after_image_stage_runtimeerror(
         self, mock_audio_clip
     ):
-        """IMAGE_AI_FALLBACK=off aborts the image stage before render: the
-        string-prompt web route raises RuntimeError from the searcher, the
-        run fails, and no video is composed (script/TTS/network mocked)."""
+        """Unexpected searcher errors still abort before render even when
+        ordinary missing optional web scenes can be skipped."""
         gen = ExplainerGenerator(subject="test", images_only=True, image_source="web")
         string_prompts = [
             "PSG vs Inter UCL final 2025",
@@ -481,11 +480,12 @@ class TestExplainerGenerator:
             ) as spy_network,
         ):
             mock_searcher.return_value.get_images.side_effect = RuntimeError(
-                "Prompt 'PSG vs Inter UCL final 2025' got no image: web "
-                "candidates were exhausted and IMAGE_AI_FALLBACK is disabled"
+                "Unexpected image search failure"
             )
             result = await gen.generate()
-        mock_searcher.return_value.get_images.assert_called_once_with(string_prompts)
+        mock_searcher.return_value.get_images.assert_called_once_with(
+            string_prompts, skip_unfilled=True
+        )
         spy_ai.assert_not_called()
         spy_network.assert_not_called()
         assert result is False

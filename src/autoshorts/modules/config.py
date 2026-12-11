@@ -224,7 +224,7 @@ FALLBACK_FONTS = [
 
 # Video Timing Constants
 CROSSFADE_TIME = _get_env_float("CROSSFADE_TIME", 0.5)
-START_FADE = _get_env_float("START_FADE", 1.0)
+START_FADE = _get_env_float("START_FADE", 0.30)
 
 # Fixed Video Timing (Flux Images)
 VIDEO_DURATION_SECONDS = _get_env_float("VIDEO_DURATION_SECONDS", 30.0)
@@ -281,7 +281,7 @@ MAX_ZOOM_VALUE = _get_env_float("MAX_ZOOM_VALUE", 1.15)
 # Opening Animation (cold-open S-curve zoom-out with motion blur)
 # Applied once at the start of every video to grab attention.
 OPENING_ANIMATION_ENABLED = _get_env_bool("OPENING_ANIMATION_ENABLED", True)
-OPENING_ANIMATION_DURATION = _get_env_float("OPENING_ANIMATION_DURATION", 0.9)
+OPENING_ANIMATION_DURATION = _get_env_float("OPENING_ANIMATION_DURATION", 0.50)
 OPENING_ZOOM_START = _get_env_float("OPENING_ZOOM_START", 1.25)
 OPENING_EASING_POWER = _get_env_float("OPENING_EASING_POWER", 3.0)
 OPENING_BLUR_SAMPLES = _get_env_int("OPENING_BLUR_SAMPLES", 8)

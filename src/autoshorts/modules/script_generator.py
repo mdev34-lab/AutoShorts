@@ -19,6 +19,25 @@ from .web_search import WebSearcher
 FALLBACK_PARAGRAPHS: list[str] = []
 
 
+# Recognize the observed malformed verb, not arbitrary written languages.
+_NARRATION_CORRUPTION = re.compile(
+    r"(?:\u4fdd\u8bc1(?:\s*[,;]\s*|\s+)\u4fdd\u8bc1(?:\s*[,;]\s*|\s+)\u4fdd\u8bc1"
+    r"|\u4fdd\u8bc1(?:iko|iu)\b)",
+    re.IGNORECASE,
+)
+
+
+def strip_observed_narration_corruption(text: str) -> str:
+    """Remove only the known malformed sequence from legacy captions."""
+    return _NARRATION_CORRUPTION.sub(" ", text)
+
+
+def has_observed_narration_corruption(paragraphs: list[str]) -> bool:
+    return any(
+        _NARRATION_CORRUPTION.search(p) for p in paragraphs if isinstance(p, str)
+    )
+
+
 class TotalDeadlineExceeded(requests.RequestException):
     """Total wall-clock deadline for one API call was exceeded mid-response."""
 
@@ -475,6 +494,12 @@ class ScriptGenerator:
                         )
                 data = self._make_json_api_call(system_prompt, prompt)
                 proposed = data.get("paragraphs") or []
+                if has_observed_narration_corruption(proposed):
+                    corrections_flagged = True
+                    log(
+                        "Fact-checker returned malformed narration; retrying", "WARNING"
+                    )
+                    continue
                 corrected = self._strip_verification_leakage(proposed)
                 removed_commentary = corrected != proposed
                 if removed_commentary:
