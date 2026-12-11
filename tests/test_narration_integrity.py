@@ -48,6 +48,10 @@ def test_checker_retries_observed_corruption_without_restoring_it(monkeypatch, r
         valid if recover else []
     )
     assert call.call_count == 2
+    retry_prompt = call.call_args.args[1]
+    assert "texto corrompido" in retry_prompt
+    assert "retornou 0 parágrafos" not in retry_prompt
+    assert _BAD not in retry_prompt
 
 
 @pytest.mark.asyncio
@@ -55,12 +59,22 @@ def test_checker_retries_observed_corruption_without_restoring_it(monkeypatch, r
 async def test_final_pre_tts_guard_in_both_explainer_paths(monkeypatch, images_only):
     gen = explainer.ExplainerGenerator(subject="futebol", images_only=images_only)
     monkeypatch.setattr(explainer, "setup_directories", Mock())
-    monkeypatch.setattr(explainer, "VideoBackgroundManager", Mock())
+    background = Mock()
+    background.search_and_download.return_value = "fixture.mp4"
+    monkeypatch.setattr(
+        explainer, "VideoBackgroundManager", Mock(return_value=background)
+    )
     script = [_BAD, "O primeiro gol saiu cedo.", "A torcida comemorou."]
     gen.script_generator.generate_script_with_prompts = Mock(return_value=(script, []))
     gen.script_generator.generate_script = Mock(return_value=script)
     gen.tts_system.generate_audio_only = AsyncMock()
     gen.tts_system.generate_audio_and_subtitles = AsyncMock()
     assert await gen.generate() is False
+    script_method = (
+        gen.script_generator.generate_script_with_prompts
+        if images_only
+        else gen.script_generator.generate_script
+    )
+    script_method.assert_called_once_with("futebol")
     gen.tts_system.generate_audio_only.assert_not_called()
     gen.tts_system.generate_audio_and_subtitles.assert_not_called()

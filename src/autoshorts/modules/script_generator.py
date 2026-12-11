@@ -479,6 +479,7 @@ class ScriptGenerator:
         prev_count = 0
         corrections_flagged = False
         corrected_best: list = []
+        retry_corruption = False
         for attempt in range(2):
             try:
                 prompt = user_prompt
@@ -492,9 +493,17 @@ class ScriptGenerator:
                             f"Não mescle, não remova, não junte parágrafos. "
                             f"Apenas corrija erros factuais mantendo a estrutura original."
                         )
+                    if retry_corruption:
+                        prompt += (
+                            "\n\nA narração anterior continha texto corrompido. "
+                            "Reescreva o trecho afetado em português claro, "
+                            "usando apenas fatos verificados. Não repita o texto corrompido."
+                        )
                 data = self._make_json_api_call(system_prompt, prompt)
                 proposed = data.get("paragraphs") or []
                 if has_observed_narration_corruption(proposed):
+                    retry_corruption = True
+                    prev_count = len(proposed)
                     corrections_flagged = True
                     log(
                         "Fact-checker returned malformed narration; retrying", "WARNING"

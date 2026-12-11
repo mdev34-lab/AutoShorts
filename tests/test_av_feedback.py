@@ -110,3 +110,23 @@ async def test_images_only_uses_available_web_images_above_minimum(
         assert gen._create_flux_video.call_args.args[0] == paths
     else:
         gen._create_flux_video.assert_not_called()
+
+
+@pytest.mark.parametrize("duration", [float("nan"), float("inf"), None, 0, -1])
+def test_invalid_narration_duration_fails_before_image_planning(duration):
+    with pytest.raises(ValueError, match="finite positive duration"):
+        _image_scene_count(duration, 3)
+
+
+def test_explicit_empty_prompts_keep_existing_helper_contract(monkeypatch):
+    gen = explainer.ExplainerGenerator(subject="futebol", image_source="ai")
+    paragraphs = ["O jogo começou."]
+    generate = Mock(return_value=[{"ai_prompt": "pitch", "web_query": "field"}])
+    monkeypatch.setattr(
+        gen.script_generator, "generate_image_prompts_from_script", generate
+    )
+    monkeypatch.setattr(gen, "_call_pollinations_api", Mock(return_value=["photo.jpg"]))
+    assert gen._generate_ai_images("futebol", paragraphs, 4, prompts=[]) == [
+        "photo.jpg"
+    ]
+    generate.assert_called_once_with(paragraphs, 4)

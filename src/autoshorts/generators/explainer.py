@@ -58,6 +58,12 @@ from ..modules.script_generator import has_observed_narration_corruption
 
 def _image_scene_count(audio_duration: float, seconds_per_scene: float) -> int:
     """Round up so longer narration does not stretch shots past the target."""
+    if (
+        not isinstance(audio_duration, (int, float))
+        or not math.isfinite(audio_duration)
+        or audio_duration <= 0
+    ):
+        raise ValueError("Narration must have a finite positive duration")
     if not math.isfinite(seconds_per_scene) or seconds_per_scene <= 0:
         seconds_per_scene = 3.0
     return max(3, math.ceil(audio_duration / seconds_per_scene))
@@ -198,9 +204,7 @@ class ExplainerGenerator:
                 return searcher.get_images(queries, skip_unfilled=True)
             return searcher.get_images(queries)
 
-        if prompts is not None:
-            if not prompts:
-                return []
+        if prompts:
             if isinstance(prompts[0], dict):
                 paired = prompts
             else:
@@ -306,6 +310,10 @@ class ExplainerGenerator:
             image_prompts = self.script_generator.generate_image_prompts_from_script(
                 paragraphs, num_images
             )
+
+            if not image_prompts:
+                log("Image prompt generation returned no prompts", "ERROR")
+                return False
 
             log("Step 5: Generating images...")
             assert self.subject is not None
