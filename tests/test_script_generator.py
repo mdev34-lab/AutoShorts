@@ -1607,16 +1607,103 @@ class TestTextCallRetryClassifier:
         monkeypatch.setattr(
             "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 4
         )
-        ticks = iter([0.0, 0.0, 0.0, 0.0, 999.0])
+        clock = [0.0]
         monkeypatch.setattr(
             "autoshorts.modules.script_generator.time.monotonic",
-            lambda: next(ticks, 999.0),
+            lambda: clock[0],
         )
-        mock_post.return_value = self._response(
-            {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
-        )
+
+        def slow_post(*args, **kwargs):
+            # The first attempt consumes the whole overall budget.
+            clock[0] += 999.0
+            return self._response(
+                {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+            )
+
+        mock_post.side_effect = slow_post
 
         with pytest.raises(ValueError, match="overall deadline"):
             self.generator._make_json_api_call("sys", "user")
 
         assert mock_post.call_count == 1
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_transient_408(self, mock_post, _mock_sleep):
+        good = self._response({"choices": [{"message": {"content": '{"ok": true}'}}]})
+        mock_post.side_effect = [self._http_error_response(408), good]
+
+        result = self.generator._make_json_api_call("sys", "user")
+
+        assert result == {"ok": True}
+        assert mock_post.call_count == 2
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_malformed_payloads(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 2
+        )
+        # Top-level list (TypeError on ["choices"]) and empty choices (IndexError)
+        mock_post.side_effect = [
+            self._response([{"unexpected": True}]),
+            self._response({"choices": []}),
+        ]
+
+        with pytest.raises(ValueError, match="after 2 attempts"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 2
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_non_dict_keeps_return_empty_dict_contract(
+        self, mock_post, mock_sleep
+    ):
+        mock_post.return_value = self._response(
+            {"choices": [{"message": {"content": '["not", "a", "dict"]'}}]}
+        )
+
+        assert self.generator._make_json_api_call("sys", "user") == {}
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_text_call_null_content_is_retryable_empty(self, mock_post, _mock_sleep):
+        null_content = self._response(
+            {"choices": [{"message": {"content": None}, "finish_reason": "length"}]}
+        )
+        good = self._response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Primeiro parágrafo.\nSegundo parágrafo.\n"
+                            "Terceiro parágrafo.\nQuarto parágrafo."
+                        }
+                    }
+                ]
+            }
+        )
+        mock_post.side_effect = [null_content, good]
+
+        result = self.generator._make_text_api_call("sys", "user")
+
+        assert len(result) == 4
+        assert mock_post.call_count == 2
+
+    def test_max_attempts_clamped_to_at_least_one(self, monkeypatch):
+        import importlib
+
+        from autoshorts.modules import config
+
+        monkeypatch.setenv("API_TEXT_MAX_ATTEMPTS", "0")
+        try:
+            importlib.reload(config)
+            assert config.API_TEXT_MAX_ATTEMPTS == 1
+        finally:
+            monkeypatch.undo()
+            importlib.reload(config)

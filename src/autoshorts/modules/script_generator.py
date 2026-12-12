@@ -52,6 +52,7 @@ def _post_with_deadline(
     connect_timeout: float = 10,
     read_timeout: float,
     total_deadline: float,
+    absolute_deadline: float | None = None,
 ) -> bytes:
     """POST and read the full body, aborting once ``total_deadline`` seconds pass.
 
@@ -75,6 +76,10 @@ def _post_with_deadline(
         )
         response.raise_for_status()
         deadline = time.monotonic() + total_deadline
+        if absolute_deadline is not None:
+            # Cap the streamed phase at the caller's overall deadline so
+            # retries stay bounded end to end, not just per attempt.
+            deadline = min(deadline, absolute_deadline)
         chunks: list[bytes] = []
         for chunk in response.iter_content(chunk_size=1):
             chunks.append(chunk)
@@ -872,13 +877,14 @@ class ScriptGenerator:
                     payload=payload,
                     read_timeout=API_TIMEOUT_TEXT,
                     total_deadline=remaining,
+                    absolute_deadline=overall_deadline,
                 )
                 stop_reason = _explicit_stop_reason(body)
                 if stop_reason is not None:
                     raise ValueError(f"JSON API call stopped: {stop_reason}")
                 choice = json.loads(body)["choices"][0]
                 finish_reason = choice.get("finish_reason")
-                content = choice["message"]["content"]
+                content = choice["message"].get("content")
                 if content and content.strip():
                     try:
                         result = json.loads(content)
@@ -888,10 +894,14 @@ class ScriptGenerator:
                     else:
                         if isinstance(result, dict):
                             return result
-                        last_error = (
-                            f"API returned {type(result).__name__} instead of dict"
+                        # Non-dict JSON keeps its pre-existing contract:
+                        # log and return {} immediately so unguarded callers
+                        # keep their established behavior.
+                        log(
+                            f"API returned {type(result).__name__} instead of dict",
+                            "WARNING",
                         )
-                        log(f"{last_error} {suffix}", "WARNING")
+                        return {}
                 else:
                     last_error = f"empty content (finish_reason={finish_reason})"
                     log(f"JSON API call returned {last_error} {suffix}", "WARNING")
@@ -902,16 +912,26 @@ class ScriptGenerator:
                         "JSON API call stopped: explicit Retry-After throttle "
                         f"(HTTP {status}) {suffix}"
                     ) from e
-                if status is not None and status < 500:
+                if status is not None and status < 500 and status != 408:
                     # 401/403 auth, 402 payment, 429 throttle, other client
                     # errors: retrying cannot help and risks hammering a
                     # provider that already refused or challenged us.
+                    # 408 Request Timeout stays retryable: it is transient.
                     raise ValueError(
                         f"JSON API call got non-retryable HTTP {status} {suffix}"
                     ) from e
                 last_error = str(e)
                 log(f"JSON API call failed {suffix}: {e}", "WARNING")
-            except (json.JSONDecodeError, KeyError, requests.RequestException) as e:
+            except (
+                json.JSONDecodeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                requests.RequestException,
+            ) as e:
+                # TypeError/IndexError cover malformed provider payloads
+                # (top-level list, non-dict or empty choices) that would
+                # otherwise crash instead of entering the retry path.
                 last_error = str(e)
                 log(f"JSON API call failed {suffix}: {e}", "WARNING")
             if attempt + 1 < API_TEXT_MAX_ATTEMPTS:
@@ -957,6 +977,7 @@ class ScriptGenerator:
                     payload=payload,
                     read_timeout=API_TIMEOUT_TEXT,
                     total_deadline=remaining,
+                    absolute_deadline=overall_deadline,
                 )
                 stop_reason = _explicit_stop_reason(body)
                 if stop_reason is not None:
@@ -979,7 +1000,9 @@ class ScriptGenerator:
                 else:
                     choice = response_data["choices"][0]
                     finish_reason = choice.get("finish_reason")
-                    content = choice["message"]["content"]
+                    # Providers can emit null content with a finish_reason;
+                    # treat it as the retryable empty-content case, not a crash.
+                    content = choice["message"].get("content") or ""
 
                 content = strip_markdown(content).strip()
 
@@ -1035,10 +1058,11 @@ class ScriptGenerator:
                         "ERROR",
                     )
                     return []
-                if status is not None and status < 500:
+                if status is not None and status < 500 and status != 408:
                     # 401/403 auth, 402 payment, 429 throttle, other client
                     # errors: retrying cannot help and risks hammering a
                     # provider that already refused or challenged us.
+                    # 408 Request Timeout stays retryable: it is transient.
                     log(
                         f"Text API call got non-retryable HTTP {status} {suffix}",
                         "ERROR",

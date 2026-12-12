@@ -82,6 +82,24 @@ class TestPostWithDeadline:
         finally:
             srv.server_close()
 
+    def test_absolute_deadline_caps_streamed_phase(self):
+        """A caller-supplied overall deadline bounds the body read even when
+        the per-attempt budget would allow more time."""
+        srv = _serve(_FastHandler)
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/"
+            with pytest.raises(TotalDeadlineExceeded):
+                _post_with_deadline(
+                    url,
+                    headers={},
+                    payload={},
+                    read_timeout=5,
+                    total_deadline=10,
+                    absolute_deadline=time.monotonic() - 1,
+                )
+        finally:
+            srv.server_close()
+
     def test_fast_response_returned_complete(self):
         srv = _serve(_FastHandler)
         try:
