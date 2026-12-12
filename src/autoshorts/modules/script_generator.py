@@ -89,6 +89,36 @@ def _post_with_deadline(
             response.close()
 
 
+def _retry_after_present(error: requests.HTTPError) -> bool:
+    """True when the provider attached an explicit Retry-After throttle signal."""
+    headers = getattr(error.response, "headers", None) or {}
+    return bool(headers.get("Retry-After"))
+
+
+def _explicit_stop_reason(body: bytes) -> str | None:
+    """Detect explicit provider stop signals carried on HTTP 200 bodies.
+
+    Gateways in front of OpenAI-compatible endpoints can answer challenges
+    and hard refusals with a 200 HTML page or a JSON error object; both must
+    stop the call instead of being retried as transient parse failures. Only
+    the error type/code is reported, never the provider's message text.
+    """
+    stripped = body.lstrip()
+    try:
+        data = json.loads(stripped)
+    except json.JSONDecodeError:
+        if stripped[:1] == b"<":
+            return "HTML challenge/error page instead of JSON"
+        return None
+    if isinstance(data, dict) and "choices" not in data and "error" in data:
+        error = data.get("error")
+        kind = "unknown"
+        if isinstance(error, dict):
+            kind = str(error.get("type") or error.get("code") or "unknown")
+        return f"provider error response (type={kind})"
+    return None
+
+
 class ScriptGenerator:
     """Unified script generation using Pollinations API.
 
@@ -843,6 +873,9 @@ class ScriptGenerator:
                     read_timeout=API_TIMEOUT_TEXT,
                     total_deadline=remaining,
                 )
+                stop_reason = _explicit_stop_reason(body)
+                if stop_reason is not None:
+                    raise ValueError(f"JSON API call stopped: {stop_reason}")
                 choice = json.loads(body)["choices"][0]
                 finish_reason = choice.get("finish_reason")
                 content = choice["message"]["content"]
@@ -864,6 +897,11 @@ class ScriptGenerator:
                     log(f"JSON API call returned {last_error} {suffix}", "WARNING")
             except requests.HTTPError as e:
                 status = e.response.status_code if e.response is not None else None
+                if _retry_after_present(e):
+                    raise ValueError(
+                        "JSON API call stopped: explicit Retry-After throttle "
+                        f"(HTTP {status}) {suffix}"
+                    ) from e
                 if status is not None and status < 500:
                     # 401/403 auth, 402 payment, 429 throttle, other client
                     # errors: retrying cannot help and risks hammering a
@@ -920,6 +958,10 @@ class ScriptGenerator:
                     read_timeout=API_TIMEOUT_TEXT,
                     total_deadline=remaining,
                 )
+                stop_reason = _explicit_stop_reason(body)
+                if stop_reason is not None:
+                    log(f"Text API call stopped: {stop_reason} {suffix}", "ERROR")
+                    return []
                 response_data = json.loads(body)
 
                 finish_reason = None
@@ -986,6 +1028,13 @@ class ScriptGenerator:
 
             except requests.HTTPError as e:
                 status = e.response.status_code if e.response is not None else None
+                if _retry_after_present(e):
+                    log(
+                        "Text API call stopped: explicit Retry-After throttle "
+                        f"(HTTP {status}) {suffix}",
+                        "ERROR",
+                    )
+                    return []
                 if status is not None and status < 500:
                     # 401/403 auth, 402 payment, 429 throttle, other client
                     # errors: retrying cannot help and risks hammering a

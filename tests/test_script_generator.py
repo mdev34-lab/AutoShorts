@@ -1493,13 +1493,19 @@ class TestTextCallRetryClassifier:
         return m
 
     @staticmethod
-    def _http_error_response(status):
+    def _http_error_response(status, headers=None):
         import requests as real_requests
 
         m = _api_response_mock()
         m.raise_for_status.side_effect = real_requests.HTTPError(
-            response=Mock(status_code=status)
+            response=Mock(status_code=status, headers=headers or {})
         )
+        return m
+
+    @staticmethod
+    def _raw_response(body: bytes):
+        m = _api_response_mock()
+        m.iter_content = lambda chunk_size=65536: [body]
         return m
 
     @patch("autoshorts.modules.script_generator.time.sleep")
@@ -1534,6 +1540,62 @@ class TestTextCallRetryClassifier:
 
         assert self.generator._make_text_api_call("sys", "user") == []
 
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_does_not_retry_retry_after_throttle(self, mock_post, mock_sleep):
+        mock_post.return_value = self._http_error_response(
+            503, headers={"Retry-After": "30"}
+        )
+
+        with pytest.raises(ValueError, match="Retry-After"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_stops_on_html_challenge_body(self, mock_post, mock_sleep):
+        mock_post.return_value = self._raw_response(
+            b"<html><body>challenge</body></html>"
+        )
+
+        with pytest.raises(ValueError, match="HTML challenge"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_stops_on_error_object_body(self, mock_post, mock_sleep):
+        mock_post.return_value = self._response(
+            {"error": {"type": "insufficient_quota", "message": "hidden"}}
+        )
+
+        with pytest.raises(
+            ValueError, match="provider error response .type=insufficient_quota."
+        ):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_text_call_stops_on_retry_after_and_html(self, mock_post, mock_sleep):
+        mock_post.return_value = self._http_error_response(
+            503, headers={"Retry-After": "30"}
+        )
+        assert self.generator._make_text_api_call("sys", "user") == []
+        assert mock_post.call_count == 1
+
+        mock_post.reset_mock()
+        mock_post.return_value = self._raw_response(b"<html>challenge</html>")
+        assert self.generator._make_text_api_call("sys", "user") == []
         assert mock_post.call_count == 1
         mock_sleep.assert_not_called()
 
