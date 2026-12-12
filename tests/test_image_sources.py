@@ -1642,15 +1642,26 @@ class TestTierFallthroughOnFailedDownloads:
 
         monkeypatch.setattr(ImageSearcher, "download_image", fake_download)
         monkeypatch.setattr(ImageSearcher, "_content_rejection", lambda *a, **k: None)
+        final_checks = []
+
+        def check_final(path, prompt):
+            assert path.is_file()
+            final_checks.append(prompt)
+            return None, None
+
+        monkeypatch.setattr(ImageSearcher, "_pixel_gate", staticmethod(check_final))
         searcher = ImageSearcher(context_query="Flamengo")
         searcher.search_images = fake_search
         out = searcher.get_images(["Flamengo league winners"])
         assert len(out) == 1
+        assert final_checks == ["Flamengo league winners"]
         assert any(q.startswith("Flamengo ") or q == "Flamengo" for q in searches[1:])
         # the topic tier ran once, not twice
         assert len(searches) == len(set(searches))
 
-    @pytest.mark.parametrize("rejection", ["fit_or_used", "download", "pixels"])
+    @pytest.mark.parametrize(
+        "rejection", ["fit_or_used", "download", "pixels", "final_pixels"]
+    )
     def test_context_variants_continue_until_a_fresh_photo_is_admitted(
         self, monkeypatch, tmp_path, rejection
     ):
@@ -1663,6 +1674,7 @@ class TestTierFallthroughOnFailedDownloads:
         failed_url = "https://x.example/rejected.jpg"
         downloads = []
         pixel_checks = []
+        final_checks = []
         searches = []
         monkeypatch.setattr(mod, "ALLOW_UNVERIFIED_IMAGES", True)
         monkeypatch.setattr(mod, "IMAGE_AI_FALLBACK", False)
@@ -1707,9 +1719,19 @@ class TestTierFallthroughOnFailedDownloads:
             pixel_checks.append(prompt)
             with Image.open(path) as image:
                 return (
-                    "fixture: data graphic" if image.getpixel((0, 0))[1] < 128 else None
+                    "fixture: data graphic"
+                    if rejection == "pixels" and image.getpixel((0, 0))[1] < 128
+                    else None
                 )
 
+        def check_final(path, prompt):
+            final_checks.append(prompt)
+            with Image.open(path) as image:
+                if rejection == "final_pixels" and image.getpixel((0, 0))[1] < 128:
+                    return "fixture: rejected transformed image", None
+            return None, None
+
+        monkeypatch.setattr(searcher, "_pixel_gate", check_final)
         monkeypatch.setattr(searcher, "search_images", search)
         monkeypatch.setattr(searcher, "download_image", download)
         monkeypatch.setattr(searcher, "_content_rejection", check)
@@ -1728,7 +1750,12 @@ class TestTierFallthroughOnFailedDownloads:
         ]
         assert pixel_checks == [
             previous,
-            *([scene] if rejection == "pixels" else []),
+            *([scene] if rejection in ("pixels", "final_pixels") else []),
+            scene,
+        ]
+        assert final_checks == [
+            previous,
+            *([scene] if rejection == "final_pixels" else []),
             scene,
         ]
         assert len(set(paths)) == 2
