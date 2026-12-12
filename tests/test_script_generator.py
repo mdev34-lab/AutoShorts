@@ -1477,3 +1477,84 @@ class TestTextCallResilience:
 
         assert config.API_TEXT_MAX_TOKENS == 4096
         assert config.API_TEXT_MAX_ATTEMPTS == 4
+
+
+class TestTextCallRetryClassifier:
+    """Non-retryable provider refusals (auth/payment/throttle) must not be
+    retried, and retryable transients stay inside the overall deadline."""
+
+    def setup_method(self):
+        self.generator = ScriptGenerator(web_search=False)
+
+    @staticmethod
+    def _response(payload):
+        m = _api_response_mock()
+        m.json.return_value = payload
+        return m
+
+    @staticmethod
+    def _http_error_response(status):
+        import requests as real_requests
+
+        m = _api_response_mock()
+        m.raise_for_status.side_effect = real_requests.HTTPError(
+            response=Mock(status_code=status)
+        )
+        return m
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    @pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422, 429])
+    def test_json_call_does_not_retry_client_errors(
+        self, mock_post, mock_sleep, status
+    ):
+        mock_post.return_value = self._http_error_response(status)
+
+        with pytest.raises(ValueError, match=f"non-retryable HTTP {status}"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_server_error(self, mock_post, _mock_sleep):
+        good = self._response({"choices": [{"message": {"content": '{"ok": true}'}}]})
+        mock_post.side_effect = [self._http_error_response(503), good]
+
+        result = self.generator._make_json_api_call("sys", "user")
+
+        assert result == {"ok": True}
+        assert mock_post.call_count == 2
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_text_call_does_not_retry_payment_required(self, mock_post, mock_sleep):
+        mock_post.return_value = self._http_error_response(402)
+
+        assert self.generator._make_text_api_call("sys", "user") == []
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_stops_when_overall_deadline_exhausted(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 4
+        )
+        ticks = iter([0.0, 0.0, 0.0, 0.0, 999.0])
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.time.monotonic",
+            lambda: next(ticks, 999.0),
+        )
+        mock_post.return_value = self._response(
+            {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+        )
+
+        with pytest.raises(ValueError, match="overall deadline"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1

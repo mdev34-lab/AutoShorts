@@ -827,15 +827,21 @@ class ScriptGenerator:
         if API_TEXT_MAX_TOKENS > 0:
             payload["max_tokens"] = API_TEXT_MAX_TOKENS
         last_error = "no response"
+        overall_deadline = time.monotonic() + API_TIMEOUT_TEXT_TOTAL
         for attempt in range(API_TEXT_MAX_ATTEMPTS):
             suffix = f"(attempt {attempt + 1}/{API_TEXT_MAX_ATTEMPTS})"
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = f"overall deadline of {API_TIMEOUT_TEXT_TOTAL}s exhausted"
+                log(f"JSON API call stopped: {last_error} {suffix}", "WARNING")
+                break
             try:
                 body = _post_with_deadline(
                     self.api_url,
                     headers=headers,
                     payload=payload,
                     read_timeout=API_TIMEOUT_TEXT,
-                    total_deadline=API_TIMEOUT_TEXT_TOTAL,
+                    total_deadline=remaining,
                 )
                 choice = json.loads(body)["choices"][0]
                 finish_reason = choice.get("finish_reason")
@@ -856,11 +862,24 @@ class ScriptGenerator:
                 else:
                     last_error = f"empty content (finish_reason={finish_reason})"
                     log(f"JSON API call returned {last_error} {suffix}", "WARNING")
+            except requests.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                if status is not None and status < 500:
+                    # 401/403 auth, 402 payment, 429 throttle, other client
+                    # errors: retrying cannot help and risks hammering a
+                    # provider that already refused or challenged us.
+                    raise ValueError(
+                        f"JSON API call got non-retryable HTTP {status} {suffix}"
+                    ) from e
+                last_error = str(e)
+                log(f"JSON API call failed {suffix}: {e}", "WARNING")
             except (json.JSONDecodeError, KeyError, requests.RequestException) as e:
                 last_error = str(e)
                 log(f"JSON API call failed {suffix}: {e}", "WARNING")
             if attempt + 1 < API_TEXT_MAX_ATTEMPTS:
-                time.sleep(min(2**attempt, 8))
+                time.sleep(
+                    min(2**attempt, 8, max(overall_deadline - time.monotonic(), 0))
+                )
         raise ValueError(
             f"JSON API call failed after {API_TEXT_MAX_ATTEMPTS} attempts: {last_error}"
         )
@@ -882,15 +901,24 @@ class ScriptGenerator:
         if API_TEXT_MAX_TOKENS > 0:
             payload["max_tokens"] = API_TEXT_MAX_TOKENS
 
+        overall_deadline = time.monotonic() + API_TIMEOUT_TEXT_TOTAL
         for attempt in range(API_TEXT_MAX_ATTEMPTS):
             suffix = f"(attempt {attempt + 1}/{API_TEXT_MAX_ATTEMPTS})"
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
+                log(
+                    "Text API call stopped: overall deadline of "
+                    f"{API_TIMEOUT_TEXT_TOTAL}s exhausted {suffix}",
+                    "WARNING",
+                )
+                break
             try:
                 body = _post_with_deadline(
                     self.api_url,
                     headers=headers,
                     payload=payload,
                     read_timeout=API_TIMEOUT_TEXT,
-                    total_deadline=API_TIMEOUT_TEXT_TOTAL,
+                    total_deadline=remaining,
                 )
                 response_data = json.loads(body)
 
@@ -956,10 +984,24 @@ class ScriptGenerator:
 
                     return lines[:5]
 
+            except requests.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                if status is not None and status < 500:
+                    # 401/403 auth, 402 payment, 429 throttle, other client
+                    # errors: retrying cannot help and risks hammering a
+                    # provider that already refused or challenged us.
+                    log(
+                        f"Text API call got non-retryable HTTP {status} {suffix}",
+                        "ERROR",
+                    )
+                    return []
+                log(f"Text API call failed {suffix}: {e}", "WARNING")
             except Exception as e:
                 log(f"Text API call failed {suffix}: {e}", "WARNING")
             if attempt + 1 < API_TEXT_MAX_ATTEMPTS:
-                time.sleep(min(2**attempt, 8))
+                time.sleep(
+                    min(2**attempt, 8, max(overall_deadline - time.monotonic(), 0))
+                )
 
         log(
             f"Script generation failed after {API_TEXT_MAX_ATTEMPTS} attempts",
