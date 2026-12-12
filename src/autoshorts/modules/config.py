@@ -81,6 +81,8 @@ __all__ = [
     "MAX_ZOOM_FACTOR",
     "SUBTITLE_MODE",
     "API_TIMEOUT_TEXT",
+    "API_TEXT_MAX_TOKENS",
+    "API_TEXT_MAX_ATTEMPTS",
     "API_TIMEOUT_IMAGE",
     "API_TIMEOUT_SEARCH",
     "FFPROBE_TIMEOUT",
@@ -264,9 +266,19 @@ API_TIMEOUT_TEXT = _get_env_int("API_TIMEOUT_TEXT", 30)
 # Total wall-clock budget for one text API call. requests' timeout only bounds
 # connect and inter-byte reads, so a response that keeps trickling bytes can
 # run forever without it (observed 2026-11-17: 59-minute silent hang).
-API_TIMEOUT_TEXT_TOTAL = _get_env_int("API_TIMEOUT_TEXT_TOTAL", 120)
+# Clamped to >= 1: a zero or negative budget would stop the retry loop
+# before the first attempt and silently disable text generation.
+API_TIMEOUT_TEXT_TOTAL = max(_get_env_int("API_TIMEOUT_TEXT_TOTAL", 120), 1)
 API_TIMEOUT_IMAGE = _get_env_int("API_TIMEOUT_IMAGE", 60)
 API_TIMEOUT_SEARCH = _get_env_int("API_TIMEOUT_SEARCH", 15)
+# Text-call resilience (issue #35): reasoning models can exhaust the
+# provider's default token budget mid-thought and answer with empty content,
+# so text calls send an explicit floor. Set to 0 to omit max_tokens.
+API_TEXT_MAX_TOKENS = _get_env_int("API_TEXT_MAX_TOKENS", 4096)
+# Attempts per text API call before giving up; transient empty or invalid
+# responses retry with exponential backoff instead of aborting the run.
+# Clamped to >= 1 so a misconfigured 0 cannot disable text generation.
+API_TEXT_MAX_ATTEMPTS = max(_get_env_int("API_TEXT_MAX_ATTEMPTS", 4), 1)
 FFPROBE_TIMEOUT = _get_env_int("FFPROBE_TIMEOUT", 30)
 
 # Video Processing

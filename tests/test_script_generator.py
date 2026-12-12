@@ -1351,3 +1351,382 @@ class TestVerificationLeakage:
             ScriptGenerator, "_make_json_api_call", return_value=response
         ):
             assert generator._verify_factual_claims(original, "assunto") == []
+
+
+class TestTextCallResilience:
+    """Regression tests for issue #35: text calls aborted whole runs on
+    transient empty responses and had no max_tokens knob."""
+
+    def setup_method(self):
+        self.generator = ScriptGenerator(web_search=False)
+
+    @staticmethod
+    def _response(payload):
+        m = _api_response_mock()
+        m.json.return_value = payload
+        return m
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_sends_configured_max_tokens(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_TOKENS", 4096
+        )
+        mock_post.return_value = self._response(
+            {"choices": [{"message": {"content": '{"ok": true}'}}]}
+        )
+
+        result = self.generator._make_json_api_call("sys", "user")
+
+        assert result == {"ok": True}
+        assert mock_post.call_args.kwargs["json"]["max_tokens"] == 4096
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_omits_max_tokens_when_disabled(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_TOKENS", 0
+        )
+        mock_post.return_value = self._response(
+            {"choices": [{"message": {"content": '{"ok": true}'}}]}
+        )
+
+        self.generator._make_json_api_call("sys", "user")
+
+        assert "max_tokens" not in mock_post.call_args.kwargs["json"]
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_empty_content_then_succeeds(self, mock_post, mock_sleep):
+        empty = self._response(
+            {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+        )
+        good = self._response({"choices": [{"message": {"content": '{"ok": true}'}}]})
+        mock_post.side_effect = [empty, good]
+
+        result = self.generator._make_json_api_call("sys", "user")
+
+        assert result == {"ok": True}
+        assert mock_post.call_count == 2
+        mock_sleep.assert_called_once()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_raises_after_configured_attempts(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 3
+        )
+        mock_post.return_value = self._response(
+            {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+        )
+
+        with pytest.raises(ValueError, match="after 3 attempts"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 3
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_text_call_retries_request_error_then_succeeds(
+        self, mock_post, _mock_sleep
+    ):
+        import requests as real_requests
+
+        good = self._response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Primeiro parágrafo.\nSegundo parágrafo.\n"
+                            "Terceiro parágrafo.\nQuarto parágrafo.\nQuinto parágrafo."
+                        }
+                    }
+                ]
+            }
+        )
+        mock_post.side_effect = [real_requests.ConnectionError("wobble"), good]
+
+        result = self.generator._make_text_api_call("sys", "user")
+
+        assert len(result) == 5
+        assert mock_post.call_count == 2
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_text_call_returns_empty_after_exhausting_attempts(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 2
+        )
+        mock_post.return_value = self._response(
+            {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+        )
+
+        assert self.generator._make_text_api_call("sys", "user") == []
+        assert mock_post.call_count == 2
+
+    def test_resilience_defaults(self):
+        from autoshorts.modules import config
+
+        assert config.API_TEXT_MAX_TOKENS == 4096
+        assert config.API_TEXT_MAX_ATTEMPTS == 4
+
+
+class TestTextCallRetryClassifier:
+    """Non-retryable provider refusals (auth/payment/throttle) must not be
+    retried, and retryable transients stay inside the overall deadline."""
+
+    def setup_method(self):
+        self.generator = ScriptGenerator(web_search=False)
+
+    @staticmethod
+    def _response(payload):
+        m = _api_response_mock()
+        m.json.return_value = payload
+        return m
+
+    @staticmethod
+    def _http_error_response(status, headers=None):
+        import requests as real_requests
+
+        m = _api_response_mock()
+        m.raise_for_status.side_effect = real_requests.HTTPError(
+            response=Mock(status_code=status, headers=headers or {})
+        )
+        return m
+
+    @staticmethod
+    def _raw_response(body: bytes):
+        m = _api_response_mock()
+        m.iter_content = lambda chunk_size=65536: [body]
+        return m
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    @pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422, 429])
+    def test_json_call_does_not_retry_client_errors(
+        self, mock_post, mock_sleep, status
+    ):
+        mock_post.return_value = self._http_error_response(status)
+
+        with pytest.raises(ValueError, match=f"non-retryable HTTP {status}"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_server_error(self, mock_post, _mock_sleep):
+        good = self._response({"choices": [{"message": {"content": '{"ok": true}'}}]})
+        mock_post.side_effect = [self._http_error_response(503), good]
+
+        result = self.generator._make_json_api_call("sys", "user")
+
+        assert result == {"ok": True}
+        assert mock_post.call_count == 2
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_text_call_does_not_retry_payment_required(self, mock_post, mock_sleep):
+        mock_post.return_value = self._http_error_response(402)
+
+        assert self.generator._make_text_api_call("sys", "user") == []
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_does_not_retry_retry_after_throttle(self, mock_post, mock_sleep):
+        mock_post.return_value = self._http_error_response(
+            503, headers={"Retry-After": "30"}
+        )
+
+        with pytest.raises(ValueError, match="Retry-After"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_stops_on_html_challenge_body(self, mock_post, mock_sleep):
+        mock_post.return_value = self._raw_response(
+            b"<html><body>challenge</body></html>"
+        )
+
+        with pytest.raises(ValueError, match="HTML challenge"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_stops_on_error_object_body(self, mock_post, mock_sleep):
+        mock_post.return_value = self._response(
+            {"error": {"type": "insufficient_quota", "message": "hidden"}}
+        )
+
+        with pytest.raises(
+            ValueError, match="provider error response .type=insufficient_quota."
+        ):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_text_call_stops_on_retry_after_and_html(self, mock_post, mock_sleep):
+        mock_post.return_value = self._http_error_response(
+            503, headers={"Retry-After": "30"}
+        )
+        assert self.generator._make_text_api_call("sys", "user") == []
+        assert mock_post.call_count == 1
+
+        mock_post.reset_mock()
+        mock_post.return_value = self._raw_response(b"<html>challenge</html>")
+        assert self.generator._make_text_api_call("sys", "user") == []
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_stops_when_overall_deadline_exhausted(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 4
+        )
+        clock = [0.0]
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.time.monotonic",
+            lambda: clock[0],
+        )
+
+        def slow_post(*args, **kwargs):
+            # The first attempt consumes the whole overall budget.
+            clock[0] += 999.0
+            return self._response(
+                {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+            )
+
+        mock_post.side_effect = slow_post
+
+        with pytest.raises(ValueError, match="overall deadline"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 1
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_transient_408(self, mock_post, _mock_sleep):
+        good = self._response({"choices": [{"message": {"content": '{"ok": true}'}}]})
+        mock_post.side_effect = [self._http_error_response(408), good]
+
+        result = self.generator._make_json_api_call("sys", "user")
+
+        assert result == {"ok": True}
+        assert mock_post.call_count == 2
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_malformed_payloads(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 2
+        )
+        # Top-level list (TypeError on ["choices"]) and empty choices (IndexError)
+        mock_post.side_effect = [
+            self._response([{"unexpected": True}]),
+            self._response({"choices": []}),
+        ]
+
+        with pytest.raises(ValueError, match="after 2 attempts"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 2
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_attribute_error_payloads(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 3
+        )
+        # Non-dict choices[0] (AttributeError on .get), message=None,
+        # non-string content (.strip on a list)
+        mock_post.side_effect = [
+            self._response({"choices": ["nope"]}),
+            self._response({"choices": [{"message": None}]}),
+            self._response({"choices": [{"message": {"content": [1, 2]}}]}),
+        ]
+
+        with pytest.raises(ValueError, match="after 3 attempts"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 3
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_non_dict_keeps_return_empty_dict_contract(
+        self, mock_post, mock_sleep
+    ):
+        mock_post.return_value = self._response(
+            {"choices": [{"message": {"content": '["not", "a", "dict"]'}}]}
+        )
+
+        assert self.generator._make_json_api_call("sys", "user") == {}
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
+    def test_text_call_null_content_is_retryable_empty(self, mock_post, _mock_sleep):
+        null_content = self._response(
+            {"choices": [{"message": {"content": None}, "finish_reason": "length"}]}
+        )
+        good = self._response(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Primeiro parágrafo.\nSegundo parágrafo.\n"
+                            "Terceiro parágrafo.\nQuarto parágrafo."
+                        }
+                    }
+                ]
+            }
+        )
+        mock_post.side_effect = [null_content, good]
+
+        result = self.generator._make_text_api_call("sys", "user")
+
+        assert len(result) == 4
+        assert mock_post.call_count == 2
+
+    def test_max_attempts_clamped_to_at_least_one(self, monkeypatch):
+        import importlib
+
+        from autoshorts.modules import config
+
+        monkeypatch.setenv("API_TEXT_MAX_ATTEMPTS", "0")
+        monkeypatch.setenv("API_TIMEOUT_TEXT_TOTAL", "0")
+        try:
+            importlib.reload(config)
+            assert config.API_TEXT_MAX_ATTEMPTS == 1
+            assert config.API_TIMEOUT_TEXT_TOTAL == 1
+        finally:
+            monkeypatch.undo()
+            importlib.reload(config)

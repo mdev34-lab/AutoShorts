@@ -7,6 +7,8 @@ import requests  # type: ignore[import-untyped]
 
 from .config import (
     API_KEY,
+    API_TEXT_MAX_ATTEMPTS,
+    API_TEXT_MAX_TOKENS,
     API_TIMEOUT_TEXT,
     API_TIMEOUT_TEXT_TOTAL,
     API_URL,
@@ -50,6 +52,7 @@ def _post_with_deadline(
     connect_timeout: float = 10,
     read_timeout: float,
     total_deadline: float,
+    absolute_deadline: float | None = None,
 ) -> bytes:
     """POST and read the full body, aborting once ``total_deadline`` seconds pass.
 
@@ -62,17 +65,27 @@ def _post_with_deadline(
     worst-case overshoot is one ``read_timeout``. (Closing the response from
     another thread does not reliably interrupt a blocked recv on Linux.)
     """
+    budget = total_deadline
+    if absolute_deadline is not None:
+        # Cap connect and header waits too, so the whole attempt (not just
+        # the streamed phase) stays inside the caller's overall deadline.
+        budget = min(total_deadline, absolute_deadline - time.monotonic())
+    budget = max(budget, 0.001)
     response: requests.Response | None = None
     try:
         response = requests.post(
             url,
             headers=headers,
             json=payload,
-            timeout=(connect_timeout, read_timeout),
+            timeout=(min(connect_timeout, budget), min(read_timeout, budget)),
             stream=True,
         )
         response.raise_for_status()
         deadline = time.monotonic() + total_deadline
+        if absolute_deadline is not None:
+            # Cap the streamed phase at the caller's overall deadline so
+            # retries stay bounded end to end, not just per attempt.
+            deadline = min(deadline, absolute_deadline)
         chunks: list[bytes] = []
         for chunk in response.iter_content(chunk_size=1):
             chunks.append(chunk)
@@ -85,6 +98,36 @@ def _post_with_deadline(
     finally:
         if response is not None:
             response.close()
+
+
+def _retry_after_present(error: requests.HTTPError) -> bool:
+    """True when the provider attached an explicit Retry-After throttle signal."""
+    headers = getattr(error.response, "headers", None) or {}
+    return bool(headers.get("Retry-After"))
+
+
+def _explicit_stop_reason(body: bytes) -> str | None:
+    """Detect explicit provider stop signals carried on HTTP 200 bodies.
+
+    Gateways in front of OpenAI-compatible endpoints can answer challenges
+    and hard refusals with a 200 HTML page or a JSON error object; both must
+    stop the call instead of being retried as transient parse failures. Only
+    the error type/code is reported, never the provider's message text.
+    """
+    stripped = body.lstrip()
+    try:
+        data = json.loads(stripped)
+    except json.JSONDecodeError:
+        if stripped[:1] == b"<":
+            return "HTML challenge/error page instead of JSON"
+        return None
+    if isinstance(data, dict) and "choices" not in data and "error" in data:
+        error = data.get("error")
+        kind = "unknown"
+        if isinstance(error, dict):
+            kind = str(error.get("type") or error.get("code") or "unknown")
+        return f"provider error response (type={kind})"
+    return None
 
 
 class ScriptGenerator:
@@ -802,7 +845,12 @@ class ScriptGenerator:
     # ── API helpers ──────────────────────────────────────────────────────
 
     def _make_json_api_call(self, system_prompt: str, user_prompt: str) -> dict:
-        """Make API call expecting JSON response. Retries once on empty content."""
+        """Make API call expecting JSON response.
+
+        Retries transient failures (empty content, invalid JSON, request
+        errors) with exponential backoff. Empty content is logged with the
+        provider's finish_reason so token-budget exhaustion stays visible.
+        """
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -817,34 +865,90 @@ class ScriptGenerator:
             "response_format": {"type": "json_object"},
             "temperature": 0.7,
         }
-        for attempt in range(2):
+        if API_TEXT_MAX_TOKENS > 0:
+            payload["max_tokens"] = API_TEXT_MAX_TOKENS
+        last_error = "no response"
+        overall_deadline = time.monotonic() + API_TIMEOUT_TEXT_TOTAL
+        for attempt in range(API_TEXT_MAX_ATTEMPTS):
+            suffix = f"(attempt {attempt + 1}/{API_TEXT_MAX_ATTEMPTS})"
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
+                last_error = f"overall deadline of {API_TIMEOUT_TEXT_TOTAL}s exhausted"
+                log(f"JSON API call stopped: {last_error} {suffix}", "WARNING")
+                break
             try:
                 body = _post_with_deadline(
                     self.api_url,
                     headers=headers,
                     payload=payload,
                     read_timeout=API_TIMEOUT_TEXT,
-                    total_deadline=API_TIMEOUT_TEXT_TOTAL,
+                    total_deadline=remaining,
+                    absolute_deadline=overall_deadline,
                 )
-                content = json.loads(body)["choices"][0]["message"]["content"]
+                stop_reason = _explicit_stop_reason(body)
+                if stop_reason is not None:
+                    raise ValueError(f"JSON API call stopped: {stop_reason}")
+                choice = json.loads(body)["choices"][0]
+                finish_reason = choice.get("finish_reason")
+                content = choice["message"].get("content")
                 if content and content.strip():
-                    result = json.loads(content)
-                    if not isinstance(result, dict):
+                    try:
+                        result = json.loads(content)
+                    except json.JSONDecodeError as e:
+                        last_error = f"invalid JSON: {e}"
+                        log(f"JSON API call got {last_error} {suffix}", "WARNING")
+                    else:
+                        if isinstance(result, dict):
+                            return result
+                        # Non-dict JSON keeps its pre-existing contract:
+                        # log and return {} immediately so unguarded callers
+                        # keep their established behavior.
                         log(
                             f"API returned {type(result).__name__} instead of dict",
                             "WARNING",
                         )
                         return {}
-                    return result
-                log(f"API returned empty content (attempt {attempt + 1})", "WARNING")
-            except (json.JSONDecodeError, KeyError, requests.RequestException) as e:
-                log(
-                    f"JSON API call failed (attempt {attempt + 1}): {e}",
-                    "WARNING",
+                else:
+                    last_error = f"empty content (finish_reason={finish_reason})"
+                    log(f"JSON API call returned {last_error} {suffix}", "WARNING")
+            except requests.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                if _retry_after_present(e):
+                    raise ValueError(
+                        "JSON API call stopped: explicit Retry-After throttle "
+                        f"(HTTP {status}) {suffix}"
+                    ) from e
+                if status is not None and status < 500 and status != 408:
+                    # 401/403 auth, 402 payment, 429 throttle, other client
+                    # errors: retrying cannot help and risks hammering a
+                    # provider that already refused or challenged us.
+                    # 408 Request Timeout stays retryable: it is transient.
+                    raise ValueError(
+                        f"JSON API call got non-retryable HTTP {status} {suffix}"
+                    ) from e
+                last_error = str(e)
+                log(f"JSON API call failed {suffix}: {e}", "WARNING")
+            except (
+                json.JSONDecodeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                AttributeError,
+                requests.RequestException,
+            ) as e:
+                # TypeError/IndexError/AttributeError cover malformed provider
+                # payloads (top-level list, non-dict or empty choices,
+                # message=None, non-string content) that would otherwise
+                # crash instead of entering the retry path.
+                last_error = str(e)
+                log(f"JSON API call failed {suffix}: {e}", "WARNING")
+            if attempt + 1 < API_TEXT_MAX_ATTEMPTS:
+                time.sleep(
+                    min(2**attempt, 8, max(overall_deadline - time.monotonic(), 0))
                 )
-            if attempt == 0:
-                time.sleep(1)
-        raise ValueError("JSON API call failed after 2 attempts")
+        raise ValueError(
+            f"JSON API call failed after {API_TEXT_MAX_ATTEMPTS} attempts: {last_error}"
+        )
 
     def _make_text_api_call(self, system_prompt: str, user_prompt: str) -> list:
         """Make API call and parse plain text response into paragraphs."""
@@ -860,60 +964,131 @@ class ScriptGenerator:
             ],
             "temperature": 0.7,
         }
+        if API_TEXT_MAX_TOKENS > 0:
+            payload["max_tokens"] = API_TEXT_MAX_TOKENS
 
-        try:
-            body = _post_with_deadline(
-                self.api_url,
-                headers=headers,
-                payload=payload,
-                read_timeout=API_TIMEOUT_TEXT,
-                total_deadline=API_TIMEOUT_TEXT_TOTAL,
-            )
-            response_data = json.loads(body)
-
-            if isinstance(response_data, list):
-                log("API returned a list, attempting to extract content...", "WARNING")
-                if len(response_data) > 0 and isinstance(response_data[0], dict):
-                    content = response_data[0].get("content", "") or response_data[
-                        0
-                    ].get("text", "")
-                else:
-                    content = str(response_data[0]) if response_data else ""
-            else:
-                content = response_data["choices"][0]["message"]["content"]
-
-            content = strip_markdown(content).strip()
-
-            lines = [line.strip() for line in content.split("\n") if line.strip()]
-
-            if len(lines) <= 1:
-                lines = [para.strip() for para in content.split("\n\n") if para.strip()]
-
-            if len(lines) <= 1:
-                sentences = [s.strip() + "." for s in content.split(".") if s.strip()]
-                lines = []
-                current_para = ""
-                for sentence in sentences[:15]:
-                    if current_para:
-                        current_para += " "
-                    current_para += sentence
-                    if len(current_para) > 100:
-                        lines.append(current_para)
-                        current_para = ""
-                if current_para:
-                    lines.append(current_para)
-
-            if len(lines) < 4:
+        overall_deadline = time.monotonic() + API_TIMEOUT_TEXT_TOTAL
+        for attempt in range(API_TEXT_MAX_ATTEMPTS):
+            suffix = f"(attempt {attempt + 1}/{API_TEXT_MAX_ATTEMPTS})"
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
                 log(
-                    f"Only {len(lines)} paragraphs generated, expected at least 4",
+                    "Text API call stopped: overall deadline of "
+                    f"{API_TIMEOUT_TEXT_TOTAL}s exhausted {suffix}",
                     "WARNING",
                 )
+                break
+            try:
+                body = _post_with_deadline(
+                    self.api_url,
+                    headers=headers,
+                    payload=payload,
+                    read_timeout=API_TIMEOUT_TEXT,
+                    total_deadline=remaining,
+                    absolute_deadline=overall_deadline,
+                )
+                stop_reason = _explicit_stop_reason(body)
+                if stop_reason is not None:
+                    log(f"Text API call stopped: {stop_reason} {suffix}", "ERROR")
+                    return []
+                response_data = json.loads(body)
 
-            return lines[:5]
+                finish_reason = None
+                if isinstance(response_data, list):
+                    log(
+                        "API returned a list, attempting to extract content...",
+                        "WARNING",
+                    )
+                    if len(response_data) > 0 and isinstance(response_data[0], dict):
+                        content = response_data[0].get("content", "") or response_data[
+                            0
+                        ].get("text", "")
+                    else:
+                        content = str(response_data[0]) if response_data else ""
+                else:
+                    choice = response_data["choices"][0]
+                    finish_reason = choice.get("finish_reason")
+                    # Providers can emit null content with a finish_reason;
+                    # treat it as the retryable empty-content case, not a crash.
+                    content = choice["message"].get("content") or ""
 
-        except Exception as e:
-            log(f"Script generation failed: {e}", "ERROR")
-            return []
+                content = strip_markdown(content).strip()
+
+                if not content:
+                    log(
+                        "Text API call returned empty content "
+                        f"(finish_reason={finish_reason}) {suffix}",
+                        "WARNING",
+                    )
+                else:
+                    lines = [
+                        line.strip() for line in content.split("\n") if line.strip()
+                    ]
+
+                    if len(lines) <= 1:
+                        lines = [
+                            para.strip()
+                            for para in content.split("\n\n")
+                            if para.strip()
+                        ]
+
+                    if len(lines) <= 1:
+                        sentences = [
+                            s.strip() + "." for s in content.split(".") if s.strip()
+                        ]
+                        lines = []
+                        current_para = ""
+                        for sentence in sentences[:15]:
+                            if current_para:
+                                current_para += " "
+                            current_para += sentence
+                            if len(current_para) > 100:
+                                lines.append(current_para)
+                                current_para = ""
+                        if current_para:
+                            lines.append(current_para)
+
+                    if len(lines) < 4:
+                        log(
+                            f"Only {len(lines)} paragraphs generated, "
+                            "expected at least 4",
+                            "WARNING",
+                        )
+
+                    return lines[:5]
+
+            except requests.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                if _retry_after_present(e):
+                    log(
+                        "Text API call stopped: explicit Retry-After throttle "
+                        f"(HTTP {status}) {suffix}",
+                        "ERROR",
+                    )
+                    return []
+                if status is not None and status < 500 and status != 408:
+                    # 401/403 auth, 402 payment, 429 throttle, other client
+                    # errors: retrying cannot help and risks hammering a
+                    # provider that already refused or challenged us.
+                    # 408 Request Timeout stays retryable: it is transient.
+                    log(
+                        f"Text API call got non-retryable HTTP {status} {suffix}",
+                        "ERROR",
+                    )
+                    return []
+                log(f"Text API call failed {suffix}: {e}", "WARNING")
+            except Exception as e:
+                log(f"Text API call failed {suffix}: {e}", "WARNING")
+            if attempt + 1 < API_TEXT_MAX_ATTEMPTS:
+                time.sleep(
+                    min(2**attempt, 8, max(overall_deadline - time.monotonic(), 0))
+                )
+
+        log(
+            f"Script generation failed after {API_TEXT_MAX_ATTEMPTS} attempts",
+            "ERROR",
+        )
+        return []
 
     # Bureaucratic / news-reader openers ("atraiu atenção", "ganhou destaque")
     # are a STYLE problem handled by the prompt's tone rules. They are never a

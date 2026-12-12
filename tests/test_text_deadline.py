@@ -12,6 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 
 import pytest
+import requests
 
 from autoshorts.modules.script_generator import (
     TotalDeadlineExceeded,
@@ -79,6 +80,46 @@ class TestPostWithDeadline:
             # deadline + at most one in-flight chunk read; far below the 20s
             # the trickle would take unbounded
             assert elapsed < 8
+        finally:
+            srv.server_close()
+
+    def test_absolute_deadline_caps_slow_headers(self):
+        """Connect/header waits are capped by the remaining overall budget,
+        not just the streamed phase."""
+        srv = _serve(_SlowHeadersHandler)
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/"
+            t0 = time.monotonic()
+            with pytest.raises(requests.RequestException):
+                _post_with_deadline(
+                    url,
+                    headers={},
+                    payload={},
+                    read_timeout=30,
+                    total_deadline=10,
+                    absolute_deadline=t0 + 1,
+                )
+            elapsed = time.monotonic() - t0
+            # remaining budget was 1s, far below the handler's 10s silence
+            assert elapsed < 6
+        finally:
+            srv.server_close()
+
+    def test_absolute_deadline_caps_streamed_phase(self):
+        """A caller-supplied overall deadline bounds the body read even when
+        the per-attempt budget would allow more time."""
+        srv = _serve(_FastHandler)
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/"
+            with pytest.raises(TotalDeadlineExceeded):
+                _post_with_deadline(
+                    url,
+                    headers={},
+                    payload={},
+                    read_timeout=5,
+                    total_deadline=10,
+                    absolute_deadline=time.monotonic() - 1,
+                )
         finally:
             srv.server_close()
 
