@@ -81,6 +81,8 @@ __all__ = [
     "MAX_ZOOM_FACTOR",
     "SUBTITLE_MODE",
     "API_TIMEOUT_TEXT",
+    "API_TEXT_MAX_TOKENS",
+    "API_TEXT_MAX_ATTEMPTS",
     "API_TIMEOUT_IMAGE",
     "API_TIMEOUT_SEARCH",
     "FFPROBE_TIMEOUT",
@@ -267,6 +269,13 @@ API_TIMEOUT_TEXT = _get_env_int("API_TIMEOUT_TEXT", 30)
 API_TIMEOUT_TEXT_TOTAL = _get_env_int("API_TIMEOUT_TEXT_TOTAL", 120)
 API_TIMEOUT_IMAGE = _get_env_int("API_TIMEOUT_IMAGE", 60)
 API_TIMEOUT_SEARCH = _get_env_int("API_TIMEOUT_SEARCH", 15)
+# Text-call resilience (issue #35): reasoning models can exhaust the
+# provider's default token budget mid-thought and answer with empty content,
+# so text calls send an explicit floor. Set to 0 to omit max_tokens.
+API_TEXT_MAX_TOKENS = _get_env_int("API_TEXT_MAX_TOKENS", 4096)
+# Attempts per text API call before giving up; transient empty or invalid
+# responses retry with exponential backoff instead of aborting the run.
+API_TEXT_MAX_ATTEMPTS = _get_env_int("API_TEXT_MAX_ATTEMPTS", 4)
 FFPROBE_TIMEOUT = _get_env_int("FFPROBE_TIMEOUT", 30)
 
 # Video Processing

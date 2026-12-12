@@ -7,6 +7,8 @@ import requests  # type: ignore[import-untyped]
 
 from .config import (
     API_KEY,
+    API_TEXT_MAX_ATTEMPTS,
+    API_TEXT_MAX_TOKENS,
     API_TIMEOUT_TEXT,
     API_TIMEOUT_TEXT_TOTAL,
     API_URL,
@@ -802,7 +804,12 @@ class ScriptGenerator:
     # ── API helpers ──────────────────────────────────────────────────────
 
     def _make_json_api_call(self, system_prompt: str, user_prompt: str) -> dict:
-        """Make API call expecting JSON response. Retries once on empty content."""
+        """Make API call expecting JSON response.
+
+        Retries transient failures (empty content, invalid JSON, request
+        errors) with exponential backoff. Empty content is logged with the
+        provider's finish_reason so token-budget exhaustion stays visible.
+        """
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -817,7 +824,11 @@ class ScriptGenerator:
             "response_format": {"type": "json_object"},
             "temperature": 0.7,
         }
-        for attempt in range(2):
+        if API_TEXT_MAX_TOKENS > 0:
+            payload["max_tokens"] = API_TEXT_MAX_TOKENS
+        last_error = "no response"
+        for attempt in range(API_TEXT_MAX_ATTEMPTS):
+            suffix = f"(attempt {attempt + 1}/{API_TEXT_MAX_ATTEMPTS})"
             try:
                 body = _post_with_deadline(
                     self.api_url,
@@ -826,25 +837,33 @@ class ScriptGenerator:
                     read_timeout=API_TIMEOUT_TEXT,
                     total_deadline=API_TIMEOUT_TEXT_TOTAL,
                 )
-                content = json.loads(body)["choices"][0]["message"]["content"]
+                choice = json.loads(body)["choices"][0]
+                finish_reason = choice.get("finish_reason")
+                content = choice["message"]["content"]
                 if content and content.strip():
-                    result = json.loads(content)
-                    if not isinstance(result, dict):
-                        log(
-                            f"API returned {type(result).__name__} instead of dict",
-                            "WARNING",
+                    try:
+                        result = json.loads(content)
+                    except json.JSONDecodeError as e:
+                        last_error = f"invalid JSON: {e}"
+                        log(f"JSON API call got {last_error} {suffix}", "WARNING")
+                    else:
+                        if isinstance(result, dict):
+                            return result
+                        last_error = (
+                            f"API returned {type(result).__name__} instead of dict"
                         )
-                        return {}
-                    return result
-                log(f"API returned empty content (attempt {attempt + 1})", "WARNING")
+                        log(f"{last_error} {suffix}", "WARNING")
+                else:
+                    last_error = f"empty content (finish_reason={finish_reason})"
+                    log(f"JSON API call returned {last_error} {suffix}", "WARNING")
             except (json.JSONDecodeError, KeyError, requests.RequestException) as e:
-                log(
-                    f"JSON API call failed (attempt {attempt + 1}): {e}",
-                    "WARNING",
-                )
-            if attempt == 0:
-                time.sleep(1)
-        raise ValueError("JSON API call failed after 2 attempts")
+                last_error = str(e)
+                log(f"JSON API call failed {suffix}: {e}", "WARNING")
+            if attempt + 1 < API_TEXT_MAX_ATTEMPTS:
+                time.sleep(min(2**attempt, 8))
+        raise ValueError(
+            f"JSON API call failed after {API_TEXT_MAX_ATTEMPTS} attempts: {last_error}"
+        )
 
     def _make_text_api_call(self, system_prompt: str, user_prompt: str) -> list:
         """Make API call and parse plain text response into paragraphs."""
@@ -860,60 +879,93 @@ class ScriptGenerator:
             ],
             "temperature": 0.7,
         }
+        if API_TEXT_MAX_TOKENS > 0:
+            payload["max_tokens"] = API_TEXT_MAX_TOKENS
 
-        try:
-            body = _post_with_deadline(
-                self.api_url,
-                headers=headers,
-                payload=payload,
-                read_timeout=API_TIMEOUT_TEXT,
-                total_deadline=API_TIMEOUT_TEXT_TOTAL,
-            )
-            response_data = json.loads(body)
-
-            if isinstance(response_data, list):
-                log("API returned a list, attempting to extract content...", "WARNING")
-                if len(response_data) > 0 and isinstance(response_data[0], dict):
-                    content = response_data[0].get("content", "") or response_data[
-                        0
-                    ].get("text", "")
-                else:
-                    content = str(response_data[0]) if response_data else ""
-            else:
-                content = response_data["choices"][0]["message"]["content"]
-
-            content = strip_markdown(content).strip()
-
-            lines = [line.strip() for line in content.split("\n") if line.strip()]
-
-            if len(lines) <= 1:
-                lines = [para.strip() for para in content.split("\n\n") if para.strip()]
-
-            if len(lines) <= 1:
-                sentences = [s.strip() + "." for s in content.split(".") if s.strip()]
-                lines = []
-                current_para = ""
-                for sentence in sentences[:15]:
-                    if current_para:
-                        current_para += " "
-                    current_para += sentence
-                    if len(current_para) > 100:
-                        lines.append(current_para)
-                        current_para = ""
-                if current_para:
-                    lines.append(current_para)
-
-            if len(lines) < 4:
-                log(
-                    f"Only {len(lines)} paragraphs generated, expected at least 4",
-                    "WARNING",
+        for attempt in range(API_TEXT_MAX_ATTEMPTS):
+            suffix = f"(attempt {attempt + 1}/{API_TEXT_MAX_ATTEMPTS})"
+            try:
+                body = _post_with_deadline(
+                    self.api_url,
+                    headers=headers,
+                    payload=payload,
+                    read_timeout=API_TIMEOUT_TEXT,
+                    total_deadline=API_TIMEOUT_TEXT_TOTAL,
                 )
+                response_data = json.loads(body)
 
-            return lines[:5]
+                finish_reason = None
+                if isinstance(response_data, list):
+                    log(
+                        "API returned a list, attempting to extract content...",
+                        "WARNING",
+                    )
+                    if len(response_data) > 0 and isinstance(response_data[0], dict):
+                        content = response_data[0].get("content", "") or response_data[
+                            0
+                        ].get("text", "")
+                    else:
+                        content = str(response_data[0]) if response_data else ""
+                else:
+                    choice = response_data["choices"][0]
+                    finish_reason = choice.get("finish_reason")
+                    content = choice["message"]["content"]
 
-        except Exception as e:
-            log(f"Script generation failed: {e}", "ERROR")
-            return []
+                content = strip_markdown(content).strip()
+
+                if not content:
+                    log(
+                        "Text API call returned empty content "
+                        f"(finish_reason={finish_reason}) {suffix}",
+                        "WARNING",
+                    )
+                else:
+                    lines = [
+                        line.strip() for line in content.split("\n") if line.strip()
+                    ]
+
+                    if len(lines) <= 1:
+                        lines = [
+                            para.strip()
+                            for para in content.split("\n\n")
+                            if para.strip()
+                        ]
+
+                    if len(lines) <= 1:
+                        sentences = [
+                            s.strip() + "." for s in content.split(".") if s.strip()
+                        ]
+                        lines = []
+                        current_para = ""
+                        for sentence in sentences[:15]:
+                            if current_para:
+                                current_para += " "
+                            current_para += sentence
+                            if len(current_para) > 100:
+                                lines.append(current_para)
+                                current_para = ""
+                        if current_para:
+                            lines.append(current_para)
+
+                    if len(lines) < 4:
+                        log(
+                            f"Only {len(lines)} paragraphs generated, "
+                            "expected at least 4",
+                            "WARNING",
+                        )
+
+                    return lines[:5]
+
+            except Exception as e:
+                log(f"Text API call failed {suffix}: {e}", "WARNING")
+            if attempt + 1 < API_TEXT_MAX_ATTEMPTS:
+                time.sleep(min(2**attempt, 8))
+
+        log(
+            f"Script generation failed after {API_TEXT_MAX_ATTEMPTS} attempts",
+            "ERROR",
+        )
+        return []
 
     # Bureaucratic / news-reader openers ("atraiu atenção", "ganhou destaque")
     # are a STYLE problem handled by the prompt's tone rules. They are never a
