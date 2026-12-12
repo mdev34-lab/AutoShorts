@@ -1659,6 +1659,27 @@ class TestTextCallRetryClassifier:
 
     @patch("autoshorts.modules.script_generator.time.sleep")
     @patch("autoshorts.modules.script_generator.requests.post")
+    def test_json_call_retries_attribute_error_payloads(
+        self, mock_post, _mock_sleep, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "autoshorts.modules.script_generator.API_TEXT_MAX_ATTEMPTS", 3
+        )
+        # Non-dict choices[0] (AttributeError on .get), message=None,
+        # non-string content (.strip on a list)
+        mock_post.side_effect = [
+            self._response({"choices": ["nope"]}),
+            self._response({"choices": [{"message": None}]}),
+            self._response({"choices": [{"message": {"content": [1, 2]}}]}),
+        ]
+
+        with pytest.raises(ValueError, match="after 3 attempts"):
+            self.generator._make_json_api_call("sys", "user")
+
+        assert mock_post.call_count == 3
+
+    @patch("autoshorts.modules.script_generator.time.sleep")
+    @patch("autoshorts.modules.script_generator.requests.post")
     def test_json_call_non_dict_keeps_return_empty_dict_contract(
         self, mock_post, mock_sleep
     ):
@@ -1701,9 +1722,11 @@ class TestTextCallRetryClassifier:
         from autoshorts.modules import config
 
         monkeypatch.setenv("API_TEXT_MAX_ATTEMPTS", "0")
+        monkeypatch.setenv("API_TIMEOUT_TEXT_TOTAL", "0")
         try:
             importlib.reload(config)
             assert config.API_TEXT_MAX_ATTEMPTS == 1
+            assert config.API_TIMEOUT_TEXT_TOTAL == 1
         finally:
             monkeypatch.undo()
             importlib.reload(config)

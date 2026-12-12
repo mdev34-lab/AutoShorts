@@ -65,13 +65,19 @@ def _post_with_deadline(
     worst-case overshoot is one ``read_timeout``. (Closing the response from
     another thread does not reliably interrupt a blocked recv on Linux.)
     """
+    budget = total_deadline
+    if absolute_deadline is not None:
+        # Cap connect and header waits too, so the whole attempt (not just
+        # the streamed phase) stays inside the caller's overall deadline.
+        budget = min(total_deadline, absolute_deadline - time.monotonic())
+    budget = max(budget, 0.001)
     response: requests.Response | None = None
     try:
         response = requests.post(
             url,
             headers=headers,
             json=payload,
-            timeout=(connect_timeout, read_timeout),
+            timeout=(min(connect_timeout, budget), min(read_timeout, budget)),
             stream=True,
         )
         response.raise_for_status()
@@ -927,11 +933,13 @@ class ScriptGenerator:
                 KeyError,
                 IndexError,
                 TypeError,
+                AttributeError,
                 requests.RequestException,
             ) as e:
-                # TypeError/IndexError cover malformed provider payloads
-                # (top-level list, non-dict or empty choices) that would
-                # otherwise crash instead of entering the retry path.
+                # TypeError/IndexError/AttributeError cover malformed provider
+                # payloads (top-level list, non-dict or empty choices,
+                # message=None, non-string content) that would otherwise
+                # crash instead of entering the retry path.
                 last_error = str(e)
                 log(f"JSON API call failed {suffix}: {e}", "WARNING")
             if attempt + 1 < API_TEXT_MAX_ATTEMPTS:
