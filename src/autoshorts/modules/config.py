@@ -83,6 +83,7 @@ __all__ = [
     "API_TIMEOUT_TEXT",
     "API_TEXT_MAX_TOKENS",
     "API_TEXT_MAX_ATTEMPTS",
+    "SCRIPT_REQUIRE_GROUNDED",
     "API_TIMEOUT_IMAGE",
     "API_TIMEOUT_SEARCH",
     "FFPROBE_TIMEOUT",
@@ -279,6 +280,10 @@ API_TEXT_MAX_TOKENS = _get_env_int("API_TEXT_MAX_TOKENS", 4096)
 # responses retry with exponential backoff instead of aborting the run.
 # Clamped to >= 1 so a misconfigured 0 cannot disable text generation.
 API_TEXT_MAX_ATTEMPTS = max(_get_env_int("API_TEXT_MAX_ATTEMPTS", 4), 1)
+# Script provenance (issue #36): when every web-grounded path fails the
+# pipeline falls back to an ungrounded draft. Set to true to refuse that
+# fallback instead of narrating facts that bypassed grounding.
+SCRIPT_REQUIRE_GROUNDED = _get_env_bool("SCRIPT_REQUIRE_GROUNDED", False)
 FFPROBE_TIMEOUT = _get_env_int("FFPROBE_TIMEOUT", 30)
 
 # Video Processing
