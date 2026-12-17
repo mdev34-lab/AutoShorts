@@ -13,6 +13,7 @@ from .config import (
     API_TIMEOUT_TEXT_TOTAL,
     API_URL,
     MODEL_TEXT,
+    SCRIPT_REQUIRE_GROUNDED,
 )
 from .logging_system import log
 from .utils import strip_markdown
@@ -146,6 +147,11 @@ class ScriptGenerator:
         self.custom_instructions = custom_instructions
         self.searcher = WebSearcher() if web_search else None
         self.generated_title: str | None = None
+        # Provenance of the most recent script (issue #36): True when it came
+        # from the path that supplied web search context; False for an
+        # ungrounded fallback draft (or web search was disabled); None when
+        # no script has been produced yet or every path failed.
+        self.last_script_grounded: bool | None = None
 
     def _tone_instructions(self) -> str:
         base = (
@@ -175,20 +181,46 @@ class ScriptGenerator:
             base += f"\nADDITIONAL USER INSTRUCTIONS: {self.custom_instructions}\n"
         return base
 
+    def _reset_script_provenance(self) -> None:
+        self.generated_title = None
+        self.last_script_grounded = None
+
+    @staticmethod
+    def _refuse_ungrounded() -> bool:
+        if SCRIPT_REQUIRE_GROUNDED:
+            log(
+                "Script refused: no web-grounded narration available "
+                "(SCRIPT_REQUIRE_GROUNDED=1)",
+                "ERROR",
+            )
+            return True
+        return False
+
+    def _mark_ungrounded(self) -> None:
+        self.last_script_grounded = False
+        log(
+            "Script provenance: not web-grounded; do not present as verified", "WARNING"
+        )
+
     # ── Public API ──────────────────────────────────────────────────────
 
     def generate_script(self, subject: str) -> list:
         """Generate script from subject. Searches web first, then generates grounded script."""
+        self._reset_script_provenance()
         log("Generating script...")
 
         tone_block = self._tone_instructions()
 
         if not self.web_search or not self.searcher or not subject:
+            if self._refuse_ungrounded():
+                return []
             script = self._make_text_api_call(
                 tone_block + _SYSTEM_PROMPT_SINGLE,
                 _user_prompt_single(subject, ""),
             )
             self.generated_title = self._generate_title_from_script(script, subject)
+            if script:
+                self._mark_ungrounded()
             return script
 
         # Step 1: generate independent search queries (NOT from draft — avoids circular hallucination)
@@ -217,6 +249,7 @@ class ScriptGenerator:
                         script, subject
                     )
                     log("Script verified", "SUCCESS")
+                    self.last_script_grounded = True
                     return script
                 log("Script discarded: fact verification failed closed", "ERROR")
 
@@ -230,6 +263,7 @@ class ScriptGenerator:
                         script, subject
                     )
                     log("Script verified", "SUCCESS")
+                    self.last_script_grounded = True
                     return script
                 log("Repair discarded: fact verification failed closed", "ERROR")
 
@@ -238,13 +272,16 @@ class ScriptGenerator:
             log("No search results for grounding", "WARNING")
 
         # Fallback: generate draft for title + fallback content
-        log("Generating draft as fallback...")
+        if self._refuse_ungrounded():
+            return []
+        log("Generating draft as fallback...", "WARNING")
         draft_data = self._generate_draft(subject, num_paragraphs=5)
         self.generated_title = draft_data.get("title") or None
         draft = draft_data.get("draft") or []
         draft = self._validate_paragraphs(draft)
         draft = self._ensure_paragraph_count(draft, 5)
         if draft:
+            self._mark_ungrounded()
             return draft
 
         log("All script generation paths failed", "ERROR")
@@ -252,6 +289,9 @@ class ScriptGenerator:
 
     def generate_script_from_metadata(self, meta_title: str, description: str) -> list:
         """Generate script from YouTube video title and description."""
+        self._reset_script_provenance()
+        if self._refuse_ungrounded():
+            return []
         log("Generating script from video metadata...")
         desc = description[:1000] if description else ""
         combined_content = f"Title: {meta_title}\n\nDescription: {desc}"
@@ -261,15 +301,22 @@ class ScriptGenerator:
             _user_prompt_metadata(combined_content),
         )
         self.generated_title = self._generate_title_from_script(script, meta_title)
+        if script:
+            self._mark_ungrounded()
         return script
 
     def generate_script_with_prompts(self, subject: str) -> tuple:
         """Generate script paragraphs. Searches web first, then generates grounded script."""
+        self._reset_script_provenance()
         log(f"Generating script paragraphs for: {subject}...")
 
         if not self.web_search or not self.searcher or not subject:
+            if self._refuse_ungrounded():
+                return [], []
             paragraphs, prompts = self._generate_script_with_prompts_single(subject)
             self.generated_title = self._generate_title_from_script(paragraphs, subject)
+            if paragraphs:
+                self._mark_ungrounded()
             return paragraphs, prompts
 
         # Step 1: generate independent search queries (NOT from draft)
@@ -295,6 +342,7 @@ class ScriptGenerator:
                             paragraphs, subject
                         )
                         log("Script verified", "SUCCESS")
+                        self.last_script_grounded = True
                         return paragraphs, []
                     log("Script discarded: fact verification failed closed", "ERROR")
 
@@ -307,6 +355,7 @@ class ScriptGenerator:
                         self.generated_title = self._generate_title_from_script(
                             paragraphs, subject
                         )
+                        self.last_script_grounded = True
                         return paragraphs, []
                     log("Repair discarded: fact verification failed closed", "ERROR")
 
@@ -315,13 +364,16 @@ class ScriptGenerator:
             log("No search results for grounding", "WARNING")
 
         # Fallback to draft
-        log("Generating draft as fallback...")
+        if self._refuse_ungrounded():
+            return [], []
+        log("Generating draft as fallback...", "WARNING")
         draft_data = self._generate_draft(subject, num_paragraphs=7)
         self.generated_title = draft_data.get("title") or None
         draft = draft_data.get("draft") or []
         draft = self._validate_paragraphs(draft)
         draft = self._ensure_paragraph_count(draft, 7)
         if draft:
+            self._mark_ungrounded()
             return draft, []
 
         log("All script generation paths failed", "ERROR")
