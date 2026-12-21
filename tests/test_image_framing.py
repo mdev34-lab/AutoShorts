@@ -1,6 +1,7 @@
 """Tests for subject-aware framing."""
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from autoshorts.modules.image_framing import (
@@ -215,3 +216,38 @@ def test_largest_face_wins_among_multiple(monkeypatch):
     )
     framed_rev = frame_subject(img, TW, TH)
     assert (framed_rev == framed).all()
+
+
+@pytest.mark.parametrize("w,h", [(2400, 600), (300, 1600)])
+def test_blur_fill_centers_sharp_copy_and_preserves_stock_background(w, h, monkeypatch):
+    import cv2
+
+    from autoshorts.modules import image_framing
+
+    def fail_if_subject_is_needed(_image):
+        pytest.fail("blurred fill already retains the full photo")
+
+    monkeypatch.setattr(image_framing, "subject_point", fail_if_subject_is_needed)
+    img = _noise_image(w, h)
+    framed = frame_subject(img, TW, TH)
+    contain = min(TW / w, TH / h)
+    fw, fh = int(w * contain), int(h * contain)
+    left, top = (TW - fw) // 2, (TH - fh) // 2
+    expected_photo = cv2.resize(img, (fw, fh), interpolation=cv2.INTER_AREA)
+    assert np.array_equal(framed[top : top + fh, left : left + fw], expected_photo)
+    assert abs(top - (TH - top - fh)) <= 1
+    assert abs(left - (TW - left - fw)) <= 1
+
+    cover = max(TW / w, TH / h)
+    bg = cv2.resize(
+        img, (int(w * cover) + 1, int(h * cover) + 1), interpolation=cv2.INTER_AREA
+    )
+    bx, by = (bg.shape[1] - TW) // 2, (bg.shape[0] - TH) // 2
+    radius = image_framing.SUBJECT_FILL_BLUR_RADIUS
+    expected_bg = cv2.GaussianBlur(
+        bg[by : by + TH, bx : bx + TW], (radius * 2 + 1,) * 2, 0
+    )
+    outside = np.ones((TH, TW), dtype=bool)
+    outside[top : top + fh, left : left + fw] = False
+    assert outside.any()
+    assert np.array_equal(framed[outside], expected_bg[outside])

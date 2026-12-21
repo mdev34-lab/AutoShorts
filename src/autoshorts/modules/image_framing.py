@@ -11,7 +11,8 @@ photos. This module instead:
 3. Falls back to a blurred-background fill ("fill what falls outside the
    image") when the aspect mismatch is large: a blurred cover-scaled copy
    fills the frame and the sharp contain-scaled image sits on top, so
-   nothing of the subject is cut.
+   nothing of the subject is cut. Center the whole sharp photo consistently
+   across scenes rather than moving it with the detected subject.
 
 Everything degrades gracefully: no cv2 -> old center crop; no detection ->
 geometric center.
@@ -94,7 +95,6 @@ def frame_subject(
     h, w = img_rgb.shape[:2]
     target_ratio = target_width / target_height
     img_ratio = w / h
-    cx_frac, cy_frac = subject_point(img_rgb)
     zoom_mismatch = max(img_ratio / target_ratio, target_ratio / img_ratio)
 
     if zoom_mismatch > SUBJECT_FILL_ZOOM_THRESHOLD:
@@ -118,16 +118,16 @@ def frame_subject(
             interpolation=cv2.INTER_AREA,
         )
         fh, fw = fg.shape[:2]
-        # Place the sharp copy so the subject stays in frame.
-        subj_x = int(cx_frac * fw)
-        subj_y = int(cy_frac * fh)
-        left = min(max(int(target_width * cx_frac) - subj_x, 0), target_width - fw)
-        top = min(max(int(target_height * cy_frac) - subj_y, 0), target_height - fh)
+        # The entire source is already visible, so subject tracking here only
+        # moves the sharp strip between photos. Center it on both axes.
+        left = (target_width - fw) // 2
+        top = (target_height - fh) // 2
         bg[top : top + fh, left : left + fw] = fg
         log("  Framing: aspect mismatch too large, blurred fill", "INFO")
         return bg
 
     # Cover crop centered on the subject, clamped to the image bounds.
+    cx_frac, cy_frac = subject_point(img_rgb)
     if img_ratio > target_ratio:
         crop_h = h
         crop_w = int(h * target_ratio)
