@@ -198,16 +198,16 @@ class ImageSearcher:
         img.close()
 
     @staticmethod
-    def _cache_key(prompt: str) -> str:
+    def _cache_key(prompt: str, *, legacy_ai: bool = False) -> str:
+        # img4 invalidates the old web framing; img3 is read only for AI.
         # Versioned by provider config: legacy hashes predate provenance/fit
         # gating and must never be reused, and a provider change invalidates.
         # The acceptance policy is part of the key: entries made under the
         # ALLOW_UNVERIFIED_IMAGES opt-in, or under an older/laxer policy
         # version, are never served to a stricter run.
         policy = "optin" if ALLOW_UNVERIFIED_IMAGES else "strict"
-        scheme = (
-            f"img3|{ACCEPTANCE_POLICY}|{policy}|{','.join(IMAGE_PROVIDERS)}|{prompt}"
-        )
+        version = "img3" if legacy_ai else "img4"
+        scheme = f"{version}|{ACCEPTANCE_POLICY}|{policy}|{','.join(IMAGE_PROVIDERS)}|{prompt}"
         return hashlib.sha256(scheme.encode()).hexdigest()[:16]
 
     @staticmethod
@@ -267,14 +267,16 @@ class ImageSearcher:
             return f"pictured subject could not be verified ({exc})"
 
     @classmethod
-    def _usable_cache(cls, cached_path: Path, prompt: str) -> bool:
+    def _usable_cache(
+        cls, cached_path: Path, prompt: str, *, ai_only: bool = False
+    ) -> bool:
         """Reusable only with a valid provenance record that is still allowed
         (legacy stock, interrupted runs, empty/UNVERIFIED records are
         refetched; so are AI images while the AI fallback is disabled)."""
         if not cached_path.exists():
             return False
         record = cls._read_sidecar(cached_path)
-        if record is None:
+        if record is None or (ai_only and record["kind"] != "ai"):
             return False
         if record["kind"] == "ai":
             # Cached AI bytes are reusable only while the AI fallback that
@@ -312,6 +314,16 @@ class ImageSearcher:
                 img_paths.append(str(cached_path))
                 log(f"  Using cached: {cached_path.name}", "INFO")
                 continue
+
+            if IMAGE_AI_FALLBACK:
+                # Old web entries need the new framing, but AI fallback images
+                # were never framed here and already passed this cache policy.
+                legacy_key = self._cache_key(prompt, legacy_ai=True)
+                legacy_path = IMAGE_CACHE_DIR / f"{legacy_key}.jpg"
+                if self._usable_cache(legacy_path, prompt, ai_only=True):
+                    img_paths.append(str(legacy_path))
+                    log(f"  Using cached AI fallback: {legacy_path.name}", "INFO")
+                    continue
 
             candidates = self._candidates(prompt)
             if candidates and not ALLOW_UNVERIFIED_IMAGES:
